@@ -10,7 +10,7 @@ const path = require('path');
 const { montarWorker } = require('./framework-renato/api/servidor.cjs');
 const { objetos } = require('./objetos.cjs');
 
-const VERSAO = '0.2.1';
+const VERSAO = '0.3.0';
 const ler = (p) => fs.readFileSync(path.join(__dirname, p), 'utf8');
 
 // Serializa o registro de objetos como código (função não vai em JSON).

@@ -1,4 +1,4 @@
-# Logzz02 — site + API (0.2.1)
+# Logzz02 — site + API (0.3.0)
 
 - Site e API no mesmo endereço: https://logzz02.linkportal.workers.dev/
   (index, /vendas/, /admin-configuracoes.html e /api/*), Worker `logzz02`
@@ -37,3 +37,14 @@
   Comissão não aparece na página pública.
 - A chave Logzz embutida no repo público logzz01 continua pendente
   de rotação pelo Renato (não copiada para cá).
+
+## v0.3.0 (27/12/2026) — Olhinho, acesso direto e interruptor de produção
+Padrão novo para todos os projetos (framework-renato/docs/PADRAO.md):
+olhinho mostrar/ocultar em todo campo de senha; botão "Acesso direto
+(desenvolvimento)" sem senha enquanto desenvolve; interruptor
+"Desenvolvimento acabou / produção" no Admin — ligado, o acesso
+direto some e a senha/token é exigida. Interruptor só muda com token
+Admin (letra A) ou login de administrador; salvar chave, aplicar,
+redefinir senha e gerenciar usuários continuam exigindo token/senha
+real mesmo em desenvolvimento. Modo persistido na `configurar`
+(`MODO_PRODUCAO`, desligado por padrão). Acesso direto e interruptor na tela Admin de Configurações (`/admin`). Republicar: `node gerar-worker.cjs && node publicar.cjs`.

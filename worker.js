@@ -1,4 +1,4 @@
-// logzz02 Worker 0.2.1 — gerado pelo framework-renato (api/servidor.cjs). Não edite aqui.
+// logzz02 Worker 0.3.0 — gerado pelo framework-renato (api/servidor.cjs). Não edite aqui.
 const __neon = (() => {
 // Cliente Neon Postgres via endpoint SQL HTTP — sem dependências.
 // Mesmo código no Node local e no Cloudflare Worker.
@@ -251,6 +251,222 @@ function criarConfigurar(opcoes) {
 
 return { criarConfigurar, lojaSql };
 })();
+const __acesso = (() => {
+// Acesso direto de desenvolvimento + interruptor de produção —
+// padrão Renato (27/12/2026), igual em todos os projetos:
+//
+// 1) Durante o desenvolvimento existe sempre um botão "Acesso direto
+//    (desenvolvimento)": entra sem senha e trabalha como Admin.
+// 2) Na parte Admin fica o interruptor "Desenvolvimento acabou /
+//    produção". O Renato liga quando for vender/produção: o acesso
+//    direto some na hora (sessões de desenvolvimento param de valer)
+//    e a senha/token passa a ser exigida.
+// 3) O interruptor só muda com Admin de verdade (token Admin letra A
+//    ou login de administrador com senha) — sessão de desenvolvimento
+//    NÃO liga nem desliga, para ninguém travar o Renato fora nem
+//    reabrir um projeto já em produção. Reversível só pelo Admin.
+// 4) Segredo nunca enfraquece: salvar chave A–F, "Aplicar nas
+//    plataformas", redefinir senha e gerenciar usuários continuam
+//    exigindo token/senha real mesmo em desenvolvimento (quem chama
+//    bloqueia essas rotas para a sessão de desenvolvimento), e valor
+//    de chave nunca aparece na tela.
+//
+// Estado persistido na tabela `configurar` do projeto, chave
+// MODO_PRODUCAO ('1' = produção, ausente/'0' = desenvolvimento,
+// o padrão inicial). Não é segredo e não entra no catálogo A–F;
+// nenhuma resposta devolve valor de chave.
+//
+// A sessão de desenvolvimento é um passe assinado (HMAC-SHA256 com
+// material do servidor: ADMIN_TOKEN ou DATABASE_URL, que nunca saem
+// daqui), válido por 12h, conferido a cada uso junto com o modo:
+// ligou produção, o passe morre na hora. Vai no cabeçalho
+// X-Acesso-Desenvolvimento ou no cookie acesso_desenvolvimento.
+//
+// Rotas (criarAcesso(...).tratar):
+//   GET  /api/modo           -> { producao, desenvolvimento,
+//                                 acessoDireto } (público, sem segredo)
+//   POST /api/acesso-direto  -> só em desenvolvimento; devolve
+//                               { ok, acesso, expiraEm } + cookie
+//   POST /api/modo           -> { producao: true|false }, só Admin
+//                               real (token ou autenticadoReal())
+'use strict';
+
+const CHAVE_MODO = 'MODO_PRODUCAO';
+const CABECALHO = 'x-acesso-desenvolvimento';
+const COOKIE = 'acesso_desenvolvimento';
+const VALIDADE_MS = 12 * 60 * 60 * 1000;
+
+function json(status, corpo, extra) {
+  return new Response(JSON.stringify(corpo), {
+    status,
+    headers: Object.assign({
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Headers':
+        'Content-Type, Authorization, X-Admin-Token, X-Acesso-Desenvolvimento, X-Requested-With',
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    }, extra || {}),
+  });
+}
+const erro = (status, msg) => Object.assign(new Error(msg), { status });
+
+const b64url = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)))
+  .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const deB64url = (s) => Uint8Array.from(
+  atob(String(s).replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+
+function criarAcesso(opcoes) {
+  const loja = opcoes.loja; // { listar(env)->Map, salvar(env,nome,valor) }
+  const configurar = opcoes.configurar || null; // p/ conferir token A
+
+  async function estado(env) {
+    let producao = false;
+    try {
+      const bruto = await loja.listar(env);
+      const v = String(bruto.get(CHAVE_MODO) || '').trim().toLowerCase();
+      producao = v === '1' || v === 'true' || v === 'producao';
+    } catch { producao = false; } // sem banco ainda = desenvolvimento
+    return { producao, desenvolvimento: !producao, acessoDireto: !producao };
+  }
+
+  async function chaveAssinatura(env) {
+    const material = (env && (env.ADMIN_TOKEN || env.DATABASE_URL)) || '';
+    if (!material) return null;
+    const hash = await crypto.subtle.digest('SHA-256',
+      new TextEncoder().encode('acesso-desenvolvimento:' + material));
+    return crypto.subtle.importKey('raw', hash,
+      { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+  }
+
+  async function emitir(env) {
+    const modo = await estado(env);
+    if (modo.producao) throw erro(403,
+      'Projeto em produção: o acesso direto de desenvolvimento foi ' +
+      'desligado. Entre com e-mail e senha (ou token Admin).');
+    const chave = await chaveAssinatura(env);
+    if (!chave) throw erro(503,
+      'Servidor sem ADMIN_TOKEN/DATABASE_URL: acesso direto desligado');
+    const expiraEm = Date.now() + VALIDADE_MS;
+    const corpo = b64url(new TextEncoder().encode(JSON.stringify({
+      tipo: 'desenvolvimento', exp: expiraEm,
+      nonce: [...crypto.getRandomValues(new Uint8Array(8))]
+        .map((b) => b.toString(16).padStart(2, '0')).join(''),
+    })));
+    const assinatura = await crypto.subtle.sign('HMAC', chave,
+      new TextEncoder().encode(corpo));
+    return { passe: corpo + '.' + b64url(assinatura), expiraEm };
+  }
+
+  function passeDaRequisicao(req) {
+    const cab = req.headers.get(CABECALHO);
+    if (cab) return cab.trim();
+    for (const parte of (req.headers.get('cookie') || '').split(';')) {
+      const i = parte.indexOf('=');
+      if (i > 0 && parte.slice(0, i).trim() === COOKIE)
+        return decodeURIComponent(parte.slice(i + 1).trim());
+    }
+    return '';
+  }
+
+  // Sessão de desenvolvimento válida AGORA (assinatura + prazo + modo).
+  async function ehDesenvolvimento(req, env) {
+    const passe = passeDaRequisicao(req);
+    if (!passe) return false;
+    const [corpo, assinatura] = passe.split('.');
+    if (!corpo || !assinatura) return false;
+    const chave = await chaveAssinatura(env);
+    if (!chave) return false;
+    let ok = false;
+    try {
+      ok = await crypto.subtle.verify('HMAC', chave,
+        deB64url(assinatura), new TextEncoder().encode(corpo));
+    } catch { return false; }
+    if (!ok) return false;
+    let dados = null;
+    try {
+      dados = JSON.parse(new TextDecoder().decode(deB64url(corpo)));
+    } catch { return false; }
+    if (!dados || dados.tipo !== 'desenvolvimento' ||
+        !(dados.exp > Date.now())) return false;
+    return !(await estado(env)).producao;
+  }
+
+  // Admin de verdade: token Admin válido (env ou letra A da
+  // configurar) ou login de administrador com senha, conferido por
+  // quem chama em autenticadoReal(req, env) -> boolean. Sessão de
+  // desenvolvimento nunca conta aqui.
+  async function ehAdminReal(req, env, autenticadoReal) {
+    if (configurar) {
+      const acesso = await configurar.estadoAcesso(req, env)
+        .catch(() => null);
+      if (acesso && acesso.tokenValido) return true;
+    } else if (env.ADMIN_TOKEN) {
+      const cab = req.headers.get('x-admin-token') ||
+        (req.headers.get('authorization') || '').replace(/^Bearer\s+/i, '');
+      if (cab !== '' && cab === env.ADMIN_TOKEN) return true;
+    }
+    if (typeof autenticadoReal === 'function')
+      return Boolean(await autenticadoReal(req, env).catch(() => false));
+    return false;
+  }
+
+  async function definir(req, env, producao, autenticadoReal) {
+    if (!(await ehAdminReal(req, env, autenticadoReal)))
+      throw erro(401,
+        'O interruptor "desenvolvimento acabou / produção" só muda ' +
+        'com Admin de verdade: cole o token Admin (letra A) ou entre ' +
+        'com login de administrador. Acesso direto não muda o modo.');
+    await loja.salvar(env, CHAVE_MODO, producao ? '1' : '0');
+    return estado(env);
+  }
+
+  async function tratar(req, env, opcoesTratar) {
+    const caminho = new URL(req.url).pathname.replace(/\/+$/, '') || '/';
+    if (!['/api/modo', '/api/acesso-direto'].includes(caminho)) return null;
+    try {
+      if (req.method === 'OPTIONS') return json(204, {});
+      if (caminho === '/api/modo' && req.method === 'GET')
+        return json(200, Object.assign({ ok: true }, await estado(env)));
+      if (caminho === '/api/acesso-direto' && req.method === 'POST') {
+        const { passe, expiraEm } = await emitir(env);
+        const seguro = new URL(req.url).protocol === 'https:' ? '; Secure' : '';
+        return json(200, { ok: true, desenvolvimento: true,
+          acesso: passe, expiraEm,
+          mensagem: 'Acesso direto de desenvolvimento liberado. ' +
+            'Salvar chaves, aplicar e o interruptor de produção ' +
+            'continuam pedindo o token Admin.' }, {
+          'Set-Cookie': COOKIE + '=' + passe +
+            '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' +
+            Math.floor(VALIDADE_MS / 1000) + seguro });
+      }
+      if (caminho === '/api/modo' && req.method === 'POST') {
+        const corpo = await req.json().catch(() => ({}));
+        if (typeof corpo.producao !== 'boolean')
+          throw erro(400, 'Informe { producao: true } para produção ' +
+            'ou { producao: false } para voltar a desenvolvimento');
+        const modo = await definir(req, env, corpo.producao,
+          opcoesTratar && opcoesTratar.autenticadoReal);
+        return json(200, Object.assign({ ok: true,
+          mensagem: modo.producao
+            ? 'Produção ligada: acesso direto desligado, senha/token ' +
+              'exigidos. Para voltar, desligue aqui com o token Admin.'
+            : 'Desenvolvimento ligado de novo: o botão de acesso ' +
+              'direto voltou.' }, modo));
+      }
+      return json(405, { erro: 'Método não permitido em ' + caminho });
+    } catch (e) {
+      return json(e.status || 500, { erro: e.message || 'Erro interno' });
+    }
+  }
+
+  return { estado, emitir, ehDesenvolvimento, ehAdminReal, definir,
+    tratar, CHAVE_MODO, CABECALHO, COOKIE };
+}
+
+
+return { criarAcesso };
+})();
 const __nucleo = (() => {
 // Núcleo de API comum a todos os projetos — sem dependências.
 // Mesmo código no Node local e no Cloudflare Worker; banco Neon Postgres
@@ -288,7 +504,7 @@ function criarApi(config) {
       headers: {
         'Content-Type': 'application/json; charset=utf-8',
         'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Admin-Token',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Admin-Token, X-Acesso-Desenvolvimento',
         'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
       },
     });
@@ -310,6 +526,16 @@ function criarApi(config) {
     const cab = req.headers.get('x-admin-token') ||
       (req.headers.get('authorization') || '').replace(/^Bearer\s+/i, '');
     return cab !== '' && cab === env.ADMIN_TOKEN;
+  }
+
+  // Acesso direto de desenvolvimento (api/acesso.cjs): em modo
+  // desenvolvimento o passe vale como Admin para dados; em produção
+  // não vale nada. Salvar chave/aplicar/interruptor nunca aceitam o
+  // passe — isso é do configurar.cjs/acesso.cjs, que só olham token.
+  async function ehDesenvolvimento(req, env) {
+    return config.acesso
+      ? config.acesso.ehDesenvolvimento(req, env).catch(() => false)
+      : false;
   }
 
   function exigirAdmin(req, env) {
@@ -455,7 +681,7 @@ function criarApi(config) {
       const corpo = req.method === 'GET' ? {} : await req.json().catch(() => ({}));
 
       if (req.method === 'GET' || corpo.acao === 'select') {
-        const admin = ehAdmin(req, env);
+        const admin = ehAdmin(req, env) || await ehDesenvolvimento(req, env);
         if (!PUBLICAS.has(tabela) && !admin) {
           throw Object.assign(new Error('Leitura desta tabela exige token Admin'), { status: 401 });
         }
@@ -473,7 +699,8 @@ function criarApi(config) {
         return json(200, corpo.maybeSingle ? (rows[0] || null) : rows);
       }
 
-      exigirAdmin(req, env);
+      if (!ehAdmin(req, env) && !(await ehDesenvolvimento(req, env)))
+        exigirAdmin(req, env); // lança 401/503 com a mensagem padrão
       if (corpo.acao === 'insert') return json(200, await inserir(env, tabela, corpo.dados));
       if (corpo.acao === 'update') return json(200, await atualizar(env, tabela, corpo.dados, corpo.match));
       if (corpo.acao === 'delete') return json(200, await excluir(env, tabela, corpo.match));
@@ -545,6 +772,11 @@ const __generica = (() => {
 //                                       sem token; ver configurar.cjs)
 //   POST /api/configurar[/aplicar]   -> salvar/aplicar: token Admin
 //   GET  /api/objetos                -> registro: objetos e métodos
+//   GET  /api/modo                  -> { producao, desenvolvimento,
+//                                       acessoDireto } (público)
+//   POST /api/acesso-direto         -> passe sem senha, só em
+//                                       desenvolvimento (acesso.cjs)
+//   POST /api/modo {producao}       -> interruptor, só token Admin
 //   GET|POST /api/objeto/:nome/:metodo
 //        -> chama o método do objeto; corpo JSON (ou query no GET) são
 //           os argumentos; método `publico:true` abre, o resto exige
@@ -565,6 +797,7 @@ function dependenciasPadrao() {
     criarConfigurar: require('./configurar.cjs').criarConfigurar,
     lojaSql: require('./configurar.cjs').lojaSql,
     sqlNeon: require('./neon.cjs').sqlNeon,
+    criarAcesso: require('./acesso.cjs').criarAcesso,
   }; } catch { return {}; } // Worker embutido: deps vêm de fora
 }
 
@@ -574,13 +807,20 @@ function criarApiGenerica(config, deps) {
     throw new Error('api/generica.cjs: dependências do framework não ' +
       'carregadas (nucleo/configurar/neon) — no Worker passe deps');
   const sql = config.sqlImpl || d.sqlNeon;
-  const nucleo = d.criarApi(Object.assign({}, config, { sqlImpl: sql }));
+  const loja = config.lojaConfigurar || d.lojaSql(sql);
   const configurar = d.criarConfigurar({
-    loja: config.lojaConfigurar || d.lojaSql(sql),
+    loja,
     workerNome: config.workerNome || config.servico,
     catalogo: config.catalogo,
     fetchImpl: config.fetchImpl,
   });
+  // Acesso direto de desenvolvimento + interruptor de produção
+  // (padrão 27/12/2026, api/acesso.cjs). Sem criarAcesso nas deps
+  // (Worker antigo), a API segue só com token, sem quebrar.
+  const acesso = d.criarAcesso
+    ? d.criarAcesso({ loja, configurar }) : null;
+  const nucleo = d.criarApi(Object.assign({}, config,
+    { sqlImpl: sql, acesso }));
 
   // Registro de objetos: nome -> { metodo -> função | {publico, executar} }
   const NOMES = /^[A-Za-z][A-Za-z0-9_]*$/;
@@ -606,7 +846,7 @@ function criarApiGenerica(config, deps) {
       status,
       headers: { 'Content-Type': 'application/json; charset=utf-8',
         'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Admin-Token',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Admin-Token, X-Acesso-Desenvolvimento',
         'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS' },
     });
   }
@@ -629,11 +869,14 @@ function criarApiGenerica(config, deps) {
     const def = metodos.get(metodo);
     if (!def) throw erro(404, 'Método não encontrado: ' + nome + '.' + metodo +
       '. Métodos: ' + [...metodos.keys()].join(', '));
-    const acesso = await configurar.estadoAcesso(req, env)
+    const acessoCfg = await configurar.estadoAcesso(req, env)
       .catch(() => ({ modo: 'estado', tokenExiste: true, tokenValido: false }));
-    const admin = acesso.tokenValido;
+    const desenvolvimento = !acessoCfg.tokenValido && acesso
+      ? await acesso.ehDesenvolvimento(req, env).catch(() => false)
+      : false;
+    const admin = acessoCfg.tokenValido || desenvolvimento;
     if (!def.publico && !admin) {
-      if (!acesso.tokenExiste)
+      if (!acessoCfg.tokenExiste)
         throw erro(503, nome + '.' + metodo + ' exige token Admin, mas ' +
           'nenhum ADMIN_TOKEN foi configurado ainda (letra A)');
       throw erro(401, 'Token Admin ausente ou inválido para ' +
@@ -649,7 +892,7 @@ function criarApiGenerica(config, deps) {
         : {};
     }
     const resultado = await def.executar({
-      env, req, args, admin,
+      env, req, args, admin, desenvolvimento,
       sql: (query, params) => sql(env, query, params || []),
     });
     if (resultado instanceof Response) return resultado;
@@ -662,6 +905,10 @@ function criarApiGenerica(config, deps) {
     try {
       if (req.method === 'OPTIONS' && caminho.startsWith('/api/'))
         return json(204, {});
+      if (acesso) {
+        const rModo = await acesso.tratar(req, env);
+        if (rModo) return rModo;
+      }
       const rCfg = await configurar.tratar(req, env);
       if (rCfg) return rCfg;
       if (caminho === '/api/objetos' && req.method === 'GET')
@@ -683,7 +930,7 @@ function criarApiGenerica(config, deps) {
     }
   }
 
-  return { tratar, registro, configurar, nucleo };
+  return { tratar, registro, configurar, nucleo, acesso };
 }
 
 // Site + API no mesmo endereço (padrão nomeNN, sem Worker -api separado):
@@ -724,8 +971,8 @@ function criarManipuladorSite(config, deps) {
 
 return { criarApiGenerica, criarManipuladorSite };
 })();
-const __config = {"servico":"logzz02","versao":"0.2.1","urlSite":"https://logzz02.linkportal.workers.dev/","tabelas":["produtos","links_afiliado","vendas","comissoes","configuracao_empresa","settings"],"publicas":["produtos"],"rotas":{"/":"index","/index.html":"index","/vendas":"vendas","/vendas/":"vendas","/vendas/index.html":"vendas","/admin":"admin","/admin-configuracoes.html":"admin"},"paginaReservaBase":"https://linkportal.github.io/logzz01"};
-__config.paginas = {"index":"<!DOCTYPE html>\n<html lang=\"pt-BR\">\n<head>\n    <meta charset=\"UTF-8\">\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n    <title>Logzz — Sistema de Afiliados, Produtores e Fornecedores</title>\n    <style>\n        * { margin: 0; padding: 0; box-sizing: border-box; }\n        body {\n            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;\n            line-height: 1.6;\n            color: #333;\n            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);\n            min-height: 100vh;\n        }\n        .container {\n            max-width: 1200px;\n            margin: 0 auto;\n            padding: 0 20px;\n        }\n        header {\n            background: rgba(255,255,255,0.95);\n            padding: 1rem 0;\n            position: sticky;\n            top: 0;\n            z-index: 100;\n            box-shadow: 0 2px 10px rgba(0,0,0,0.1);\n        }\n        .nav {\n            display: flex;\n            justify-content: space-between;\n            align-items: center;\n            max-width: 1200px;\n            margin: 0 auto;\n            padding: 0 20px;\n        }\n        .logo {\n            font-size: 1.5rem;\n            font-weight: 800;\n            color: #667eea;\n            text-decoration: none;\n        }\n        .logo span { color: #764ba2; }\n        .nav-links {\n            display: flex;\n            gap: 2rem;\n            list-style: none;\n        }\n        .nav-links a {\n            text-decoration: none;\n            color: #555;\n            font-weight: 500;\n            transition: color 0.3s;\n        }\n        .nav-links a:hover { color: #667eea; }\n        .btn-primary {\n            background: #667eea;\n            color: white;\n            padding: 0.6rem 1.2rem;\n            border-radius: 6px;\n            text-decoration: none;\n            font-weight: 600;\n            transition: background 0.3s;\n        }\n        .btn-primary:hover { background: #5568d3; }\n\n        .hero {\n            text-align: center;\n            padding: 100px 20px;\n            color: white;\n        }\n        .hero h1 {\n            font-size: 3rem;\n            margin-bottom: 1rem;\n            line-height: 1.2;\n        }\n        .hero h1 span { color: #ffd700; }\n        .hero p {\n            font-size: 1.25rem;\n            margin-bottom: 2rem;\n            opacity: 0.95;\n            max-width: 700px;\n            margin-left: auto;\n            margin-right: auto;\n        }\n        .hero-actions {\n            display: flex;\n            gap: 1rem;\n            justify-content: center;\n            flex-wrap: wrap;\n        }\n        .btn-outline {\n            background: transparent;\n            color: white;\n            border: 2px solid white;\n            padding: 0.6rem 1.2rem;\n            border-radius: 6px;\n            text-decoration: none;\n            font-weight: 600;\n            transition: all 0.3s;\n        }\n        .btn-outline:hover {\n            background: white;\n            color: #667eea;\n        }\n\n        .features {\n            background: white;\n            padding: 80px 20px;\n        }\n        .section-title {\n            text-align: center;\n            font-size: 2rem;\n            margin-bottom: 3rem;\n            color: #333;\n        }\n        .section-title span { color: #667eea; }\n        .features-grid {\n            display: grid;\n            grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));\n            gap: 2rem;\n            max-width: 1000px;\n            margin: 0 auto;\n        }\n        .feature-card {\n            background: #f8f9fa;\n            padding: 2rem;\n            border-radius: 12px;\n            text-align: center;\n            border: 1px solid #e9ecef;\n            transition: transform 0.3s;\n        }\n        .feature-card:hover { transform: translateY(-5px); }\n        .feature-icon { font-size: 2.5rem; margin-bottom: 1rem; display: block; }\n        .feature-card h3 { margin-bottom: 0.8rem; color: #667eea; }\n        .feature-card p { color: #666; font-size: 0.95rem; }\n\n        .cta {\n            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);\n            padding: 80px 20px;\n            text-align: center;\n            color: white;\n        }\n        .cta h2 { font-size: 2.5rem; margin-bottom: 1rem; }\n        .cta p { font-size: 1.1rem; margin-bottom: 2rem; opacity: 0.95; }\n\n        footer {\n            background: rgba(255,255,255,0.9);\n            padding: 2rem 20px;\n            text-align: center;\n            color: #666;\n            font-size: 0.9rem;\n        }\n\n        @media (max-width: 768px) {\n            .hero h1 { font-size: 2rem; }\n            .nav-links { display: none; }\n            .hero-actions { flex-direction: column; align-items: center; }\n        }\n    </style>\n</head>\n<body>\n\n    <header>\n        <div class=\"nav\">\n            <a href=\"#\" class=\"logo\">Logzz<span>02</span></a>\n            <ul class=\"nav-links\">\n                <li><a href=\"#produtores\">Produtores</a></li>\n                <li><a href=\"#fornecedores\">Fornecedores</a></li>\n                <li><a href=\"#afiliados\">Afiliados</a></li>\n                <li><a href=\"login.html\">Entrar</a></li>\n                <li><a href=\"cadastro.html\">Cadastre-se</a></li>\n                <li><a href=\"admin-configuracoes.html\">Admin</a></li>\n            </ul>\n        </div>\n    </header>\n\n    <section class=\"hero\">\n        <h1>Venda mais com <span>Logzz</span></h1>\n        <p>Plataforma completa de afiliados para produtores, fornecedores e afiliados. Banco de dados na <strong>Neon</strong> e código no <strong>GitHub</strong>.</p>\n        <div class=\"hero-actions\">\n            <a href=\"#cadastro\" class=\"btn-primary\">Começar agora</a>\n            <a href=\"#recursos\" class=\"btn-outline\">Ver recursos</a>\n        </div>\n    </section>\n\n    <section id=\"recursos\" class=\"features\">\n        <h2 class=\"section-title\">Recursos para <span>todos</span></h2>\n        <div class=\"features-grid\">\n            <div class=\"feature-card\">\n                <span class=\"feature-icon\">🏭</span>\n                <h3>Produtores</h3>\n                <p>Cadastre seus produtos, gerencie estoque e acompanhe vendas em tempo real.</p>\n            </div>\n            <div class=\"feature-card\">\n                <span class=\"feature-icon\">🏢</span>\n                <h3>Fornecedores</h3>\n                <p>Disponibilize produtos para revenda e conecte-se com produtores e afiliados.</p>\n            </div>\n            <div class=\"feature-card\">\n                <span class=\"feature-icon\">🤝</span>\n                <h3>Afiliados</h3>\n                <p>Divulgue produtos e ganhe comissões por cada venda gerada pelo seu link.</p>\n            </div>\n            <div class=\"feature-card\">\n                <span class=\"feature-icon\">💳</span>\n                <h3>Pagamentos</h3>\n                <p>Integração com gateways de pagamento para receber comissões automaticamente.</p>\n            </div>\n            <div class=\"feature-card\">\n                <span class=\"feature-icon\">📊</span>\n                <h3>Relatórios</h3>\n                <p>Dashboards com vendas, cliques, conversões e comissões por período.</p>\n            </div>\n            <div class=\"feature-card\">\n                <span class=\"feature-icon\">🔐</span>\n                <h3>API Logzz</h3>\n                <p>Integre seus dados com a API oficial do Logzz para sincronizar produtos e vendas.</p>\n            </div>\n        </div>\n    </section>\n\n    <section class=\"cta\">\n        <h2>Pronto para começar?</h2>\n        <p>Crie sua conta grátis e comece a vender hoje mesmo.</p>\n        <a href=\"cadastro.html\" class=\"btn-primary\" style=\"background: #ffd700; color: #333;\">Criar conta grátis</a>\n    </section>\n\n    <footer>\n        <p>&copy; 2026 Logzz02 — Sistema de Afiliados, Produtores e Fornecedores. Site e API no Cloudflare (logzz02).</p>\n    </footer>\n\n</body>\n</html>","vendas":"<!DOCTYPE html>\n<html lang=\"pt-BR\">\n<head>\n<meta charset=\"UTF-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n<title>Casa Prática — Aspirador de Pó Portátil e Progressiva Vegetal Creme | Pague na entrega</title>\n<meta name=\"description\" content=\"Aspirador de Pó Portátil por R$ 139,99 e Progressiva Vegetal Creme por R$ 150,00, com frete grátis e pagamento na entrega pelo checkout Logzz.\">\n<style>\n*{margin:0;padding:0;box-sizing:border-box}\n:root{--verde:#137547;--verde-escuro:#0d5c37;--escuro:#1d3557;--cinza:#5b6572;--fundo:#f6f8f7;--borda:#e2e8e4}\nbody{font-family:system-ui,-apple-system,\"Segoe UI\",Roboto,Arial,sans-serif;line-height:1.6;color:#222;background:var(--fundo)}\n.topo{background:var(--verde);color:#fff;text-align:center;padding:10px 16px;font-weight:700}\nheader{background:#fff;border-bottom:1px solid var(--borda)}\n.header-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;justify-content:space-between;align-items:center;gap:16px}\n.logo{font-weight:800;font-size:1.4rem;color:var(--escuro)}.logo span{color:var(--verde)}\nnav a{margin-left:20px;color:var(--cinza);font-weight:600;text-decoration:none}\n.hero{background:#fff;text-align:center;padding:48px 20px 32px}\n.selo{display:inline-block;background:#fff3cd;color:#856404;border:1px solid #ffeaa7;border-radius:20px;padding:6px 14px;font-weight:700;font-size:.9rem;margin-bottom:16px}\nh1{font-size:clamp(1.9rem,5vw,2.8rem);color:var(--escuro);line-height:1.15;margin-bottom:14px}h1 b{color:var(--verde)}\n.sub{color:var(--cinza);font-size:clamp(1rem,2.5vw,1.2rem);max-width:720px;margin:0 auto}\n.confianca{display:flex;gap:12px;justify-content:center;flex-wrap:wrap;margin-top:26px}\n.confianca span{background:#eef7f1;color:var(--verde-escuro);border:1px solid #cfe8d8;border-radius:20px;padding:8px 16px;font-weight:700;font-size:.9rem}\nsection{padding:44px 20px}.container{max-width:1100px;margin:0 auto}\n.produtos{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:24px}\n.produto{background:#fff;border:1px solid var(--borda);border-radius:16px;padding:28px 24px;box-shadow:0 4px 20px rgba(0,0,0,.06);display:flex;flex-direction:column}\n.tag{align-self:flex-start;background:#eef7f1;color:var(--verde-escuro);font-weight:700;font-size:.85rem;border-radius:20px;padding:4px 12px;margin-bottom:14px}\n.produto h2{color:var(--escuro);font-size:1.6rem;line-height:1.25;margin-bottom:10px}\n.produto p{color:var(--cinza);margin-bottom:14px}\n.produto ul{list-style:none;margin-bottom:18px}.produto li{padding:6px 0 6px 28px;position:relative}\n.produto li::before{content:\"✓\";position:absolute;left:0;color:var(--verde);font-weight:800}\n.preco{font-size:2.2rem;font-weight:800;color:var(--verde);line-height:1.1}\n.preco-nota{color:var(--cinza);font-size:.95rem;margin:4px 0 18px}\n.cta{display:block;text-align:center;background:var(--verde);color:#fff;text-decoration:none;font-weight:800;font-size:1.1rem;padding:16px 20px;border-radius:12px;margin-top:auto}\n.cta:hover{background:var(--verde-escuro)}\n.cta-nota{text-align:center;color:var(--cinza);font-size:.85rem;margin-top:10px}\n.como{background:#fff;border-top:1px solid var(--borda);border-bottom:1px solid var(--borda)}\n.como h2,.duvidas h2{text-align:center;color:var(--escuro);font-size:clamp(1.6rem,4vw,2.1rem);margin-bottom:28px}\n.passos{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}\n.passo{text-align:center;padding:22px;border:1px solid var(--borda);border-radius:12px;background:var(--fundo)}\n.num{display:inline-block;width:36px;height:36px;line-height:36px;border-radius:50%;background:var(--verde);color:#fff;font-weight:800;margin-bottom:12px}\n.passo h3{color:var(--escuro);margin-bottom:8px}.passo p{color:var(--cinza);font-size:.95rem}\n.duvidas details{background:#fff;border:1px solid var(--borda);border-radius:12px;padding:16px 20px;margin-bottom:12px}\n.duvidas summary{font-weight:700;color:var(--escuro);cursor:pointer}\n.duvidas details p{color:var(--cinza);margin-top:10px}\nfooter{text-align:center;color:var(--cinza);font-size:.9rem;padding:28px 20px 40px}\n@media(max-width:640px){nav{display:none}.header-inner{justify-content:center}}\n</style>\n</head>\n<body>\n<div class=\"topo\">Frete grátis &middot; Você só paga quando o produto chegar</div>\n<header><div class=\"header-inner\"><div class=\"logo\">Casa <span>Prática</span></div>\n<nav><a href=\"#produtos\">Produtos</a><a href=\"#como-funciona\">Como funciona</a><a href=\"#duvidas\">Dúvidas</a></nav></div></header>\n<div class=\"hero\">\n<span class=\"selo\">Pagamento na entrega</span>\n<h1>Peça agora e <b>pague só na entrega</b></h1>\n<p class=\"sub\">Dois produtos com frete grátis e checkout da Logzz. Você faz o pedido online e paga quando receber, sem pagar nada adiantado aqui nesta página.</p>\n<div class=\"confianca\"><span>✓ Frete grátis</span><span>✓ Pague na entrega</span><span>✓ Checkout Logzz</span></div>\n</div>\n<section id=\"produtos\"><div class=\"container\"><div class=\"produtos\">\n<article class=\"produto\" id=\"aspirador\">\n<span class=\"tag\">Para a casa</span>\n<h2>Aspirador de Pó Portátil</h2>\n<p>Um aspirador portátil para a limpeza do dia a dia. Veja a descrição completa do produto no checkout da Logzz antes de confirmar.</p>\n<ul><li>Formato portátil, fácil de guardar</li><li>Frete grátis</li><li>Pagamento na entrega</li></ul>\n<div class=\"preco\">R$ 139,99</div>\n<p class=\"preco-nota\">1 unidade &middot; frete grátis &middot; pague na entrega</p>\n<a class=\"cta\" href=\"https://entrega.logzz.com.br/pay/memgnygdg/oxnro-1-unidade\" rel=\"noopener\">Pedir o Aspirador — pagar na entrega</a>\n<p class=\"cta-nota\">Você será levado ao checkout da Logzz para confirmar o pedido.</p>\n</article>\n<article class=\"produto\" id=\"progressiva\">\n<span class=\"tag\">Para o cabelo</span>\n<h2>Progressiva Vegetal Creme</h2>\n<p>Creme de progressiva vegetal para cuidar dos fios em casa, seguindo as orientações do fabricante no checkout e na embalagem.</p>\n<ul><li>Progressiva em creme, de origem vegetal</li><li>Frete grátis</li><li>Pagamento na entrega</li></ul>\n<div class=\"preco\">R$ 150,00</div>\n<p class=\"preco-nota\">Frete grátis &middot; pague na entrega</p>\n<a class=\"cta\" href=\"https://entrega.logzz.com.br/pay/memknl6wl/nova-oferta--01-prog-sem-entrega-garantida-1907\" rel=\"noopener\">Pedir a Progressiva — pagar na entrega</a>\n<p class=\"cta-nota\">Você será levado ao checkout da Logzz para confirmar o pedido.</p>\n</article>\n</div></div></section>\n<section class=\"como\" id=\"como-funciona\"><div class=\"container\">\n<h2>Como funciona</h2>\n<div class=\"passos\">\n<div class=\"passo\"><span class=\"num\">1</span><h3>Escolha o produto</h3><p>Clique no botão do produto que você quer. O pedido é feito no checkout da Logzz.</p></div>\n<div class=\"passo\"><span class=\"num\">2</span><h3>Confirme o pedido</h3><p>Preencha seus dados de entrega no checkout e confira o valor total antes de confirmar.</p></div>\n<div class=\"passo\"><span class=\"num\">3</span><h3>Pague na entrega</h3><p>O produto é entregue no endereço informado e o pagamento é feito na entrega, nas condições mostradas no checkout.</p></div>\n</div></div></section>\n<section class=\"duvidas\" id=\"duvidas\"><div class=\"container\">\n<h2>Dúvidas frequentes</h2>\n<details><summary>Preciso pagar alguma coisa agora?</summary><p>Não nesta página. O pedido é confirmado no checkout da Logzz e o pagamento é feito na entrega, nas condições apresentadas lá.</p></details>\n<details><summary>O frete é grátis mesmo?</summary><p>Sim, os dois produtos desta página estão com frete grátis. Confira sempre o valor total no checkout antes de confirmar o pedido.</p></details>\n<details><summary>Qual é o preço de cada produto?</summary><p>Aspirador de Pó Portátil: R$ 139,99 (1 unidade). Progressiva Vegetal Creme: R$ 150,00. Os dois com frete grátis e pagamento na entrega.</p></details>\n<details><summary>Onde vejo os detalhes completos do produto?</summary><p>No checkout da Logzz de cada produto, ao clicar no botão de pedido. Lá estão a descrição completa e as condições de entrega e de pagamento.</p></details>\n</div></section>\n<footer>\n<p>Casa Prática &middot; Pedidos e pagamento processados pela Logzz no checkout de cada produto.</p>\n<p>Confira preço, condições de entrega e de pagamento no checkout antes de confirmar.</p>\n</footer>\n</body>\n</html>\n","admin":"<!doctype html>\n<html lang=\"pt-BR\"><head><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Admin — Configurações — Logzz02</title>\n<style>\nbody{font-family:system-ui,sans-serif;max-width:760px;margin:24px auto;padding:0 16px;color:#111}\n.cartao{border:1px solid #ccc;border-radius:10px;padding:16px;margin:14px 0}\n.estado{font-weight:600}.ok{color:#137333}.falta{color:#b3261e}\ninput{width:100%;padding:10px;margin:8px 0;box-sizing:border-box}\nbutton{padding:10px 18px;cursor:pointer}\n#msg{white-space:pre-wrap;border:1px solid #999;border-radius:8px;padding:12px;display:none;user-select:text}\na{color:#0b57d0}\n</style></head><body>\n<h1>Admin — Configurações — Logzz02</h1>\n<p>Cole cada chave na sua caixa e clique no Salvar dela, uma por vez.\nO valor fica guardado na tabela <b>Configurar</b> do banco deste projeto e\n<b>nunca aparece de volta na tela</b> — aqui só mostra “configurada” ou “não configurada”.</p>\n<p>O estado abaixo já vem do banco: chave <b>“Configurada ✓”</b> não\nprecisa ser colada de novo — cole só se for trocar o valor.</p>\n<p><label>Token do Admin (só para salvar ou aplicar; ver o estado não precisa):\n<input id=\"token\" type=\"password\" autocomplete=\"off\"></label>\n<button onclick=\"carregar()\">Abrir</button></p>\n<div id=\"msg\"></div><div id=\"lista\"></div>\n<div class=\"cartao\"><h3>Aplicar nas plataformas</h3>\n<p>Com as chaves A, B, D e E salvas, este botão grava os segredos no\nCloudflare automaticamente — você não precisa cadastrar nada lá na mão.</p>\n<button onclick=\"aplicar()\">Aplicar nas plataformas</button></div>\n<script>\nconst apiBase = new URLSearchParams(location.search).get('api')\n  || localStorage.getItem('api_configurar') || window.API_URL || '';\nif (apiBase) localStorage.setItem('api_configurar', apiBase);\nconst api = apiBase + '/api/configurar';\nconst cab = () => ({ 'Content-Type': 'application/json',\n  'X-Admin-Token': document.getElementById('token').value });\nfunction mostrar(texto, sucesso) {\n  const m = document.getElementById('msg');\n  m.style.display = 'block'; m.textContent = texto;\n  if (sucesso) setTimeout(() => { m.style.display = 'none'; }, 6000);\n  // erro fica fixo e selecionável, para copiar e colar de volta\n}\nasync function carregar() {\n  const r = await fetch(api, { headers: cab() });\n  const d = await r.json().catch(() => ({}));\n  if (!r.ok) return mostrar('Erro: ' + (d.erro || r.status), false);\n  if (d.exigeTokenParaSalvar) mostrar('Estado carregado do banco. ' +\n    'Para salvar ou aplicar, cole o Token do Admin (letra A) acima.', false);\n  document.getElementById('lista').innerHTML = d.chaves.map((c) => `\n    <div class=\"cartao\">\n      <h3>${c.letra}) ${c.nome}</h3>\n      <p>${c.rotulo}</p>\n      <p class=\"estado ${c.configurada ? 'ok' : 'falta'}\">${c.configurada ? 'Configurada ✓' : 'Não configurada'}</p>\n      <p><b>Onde pegar:</b> ${c.ondePegar} ${c.link ? `<a href=\"${c.link}\" target=\"_blank\" rel=\"noopener\">abrir</a>` : ''}</p>\n      <input id=\"campo-${c.nome}\" type=\"${c.segredo ? 'password' : 'text'}\" autocomplete=\"off\"\n             placeholder=\"${c.configurada ? 'Já configurada — cole só se for trocar' : 'Cole aqui o valor de ' + c.nome}\">\n      <button onclick=\"salvar('${c.nome}')\">Salvar ${c.letra})</button>\n    </div>`).join('');\n}\nasync function salvar(nome) {\n  const campo = document.getElementById('campo-' + nome);\n  const r = await fetch(api, { method: 'POST', headers: cab(),\n    body: JSON.stringify({ nome, valor: campo.value }) });\n  const d = await r.json().catch(() => ({}));\n  if (!r.ok) return mostrar('Erro: ' + (d.erro || r.status), false);\n  campo.value = ''; mostrar(d.mensagem, true); carregar();\n}\nasync function aplicar() {\n  const r = await fetch(api + '/aplicar', { method: 'POST', headers: cab(), body: '{}' });\n  const d = await r.json().catch(() => ({}));\n  mostrar(r.ok ? d.mensagem : 'Erro: ' + (d.erro || r.status), r.ok);\n}\ncarregar();\n</script></body></html>\n"};
+const __config = {"servico":"logzz02","versao":"0.3.0","urlSite":"https://logzz02.linkportal.workers.dev/","tabelas":["produtos","links_afiliado","vendas","comissoes","configuracao_empresa","settings"],"publicas":["produtos"],"rotas":{"/":"index","/index.html":"index","/vendas":"vendas","/vendas/":"vendas","/vendas/index.html":"vendas","/admin":"admin","/admin-configuracoes.html":"admin"},"paginaReservaBase":"https://linkportal.github.io/logzz01"};
+__config.paginas = {"index":"<!DOCTYPE html>\n<html lang=\"pt-BR\">\n<head>\n    <meta charset=\"UTF-8\">\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n    <title>Logzz — Sistema de Afiliados, Produtores e Fornecedores</title>\n    <style>\n        * { margin: 0; padding: 0; box-sizing: border-box; }\n        body {\n            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;\n            line-height: 1.6;\n            color: #333;\n            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);\n            min-height: 100vh;\n        }\n        .container {\n            max-width: 1200px;\n            margin: 0 auto;\n            padding: 0 20px;\n        }\n        header {\n            background: rgba(255,255,255,0.95);\n            padding: 1rem 0;\n            position: sticky;\n            top: 0;\n            z-index: 100;\n            box-shadow: 0 2px 10px rgba(0,0,0,0.1);\n        }\n        .nav {\n            display: flex;\n            justify-content: space-between;\n            align-items: center;\n            max-width: 1200px;\n            margin: 0 auto;\n            padding: 0 20px;\n        }\n        .logo {\n            font-size: 1.5rem;\n            font-weight: 800;\n            color: #667eea;\n            text-decoration: none;\n        }\n        .logo span { color: #764ba2; }\n        .nav-links {\n            display: flex;\n            gap: 2rem;\n            list-style: none;\n        }\n        .nav-links a {\n            text-decoration: none;\n            color: #555;\n            font-weight: 500;\n            transition: color 0.3s;\n        }\n        .nav-links a:hover { color: #667eea; }\n        .btn-primary {\n            background: #667eea;\n            color: white;\n            padding: 0.6rem 1.2rem;\n            border-radius: 6px;\n            text-decoration: none;\n            font-weight: 600;\n            transition: background 0.3s;\n        }\n        .btn-primary:hover { background: #5568d3; }\n\n        .hero {\n            text-align: center;\n            padding: 100px 20px;\n            color: white;\n        }\n        .hero h1 {\n            font-size: 3rem;\n            margin-bottom: 1rem;\n            line-height: 1.2;\n        }\n        .hero h1 span { color: #ffd700; }\n        .hero p {\n            font-size: 1.25rem;\n            margin-bottom: 2rem;\n            opacity: 0.95;\n            max-width: 700px;\n            margin-left: auto;\n            margin-right: auto;\n        }\n        .hero-actions {\n            display: flex;\n            gap: 1rem;\n            justify-content: center;\n            flex-wrap: wrap;\n        }\n        .btn-outline {\n            background: transparent;\n            color: white;\n            border: 2px solid white;\n            padding: 0.6rem 1.2rem;\n            border-radius: 6px;\n            text-decoration: none;\n            font-weight: 600;\n            transition: all 0.3s;\n        }\n        .btn-outline:hover {\n            background: white;\n            color: #667eea;\n        }\n\n        .features {\n            background: white;\n            padding: 80px 20px;\n        }\n        .section-title {\n            text-align: center;\n            font-size: 2rem;\n            margin-bottom: 3rem;\n            color: #333;\n        }\n        .section-title span { color: #667eea; }\n        .features-grid {\n            display: grid;\n            grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));\n            gap: 2rem;\n            max-width: 1000px;\n            margin: 0 auto;\n        }\n        .feature-card {\n            background: #f8f9fa;\n            padding: 2rem;\n            border-radius: 12px;\n            text-align: center;\n            border: 1px solid #e9ecef;\n            transition: transform 0.3s;\n        }\n        .feature-card:hover { transform: translateY(-5px); }\n        .feature-icon { font-size: 2.5rem; margin-bottom: 1rem; display: block; }\n        .feature-card h3 { margin-bottom: 0.8rem; color: #667eea; }\n        .feature-card p { color: #666; font-size: 0.95rem; }\n\n        .cta {\n            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);\n            padding: 80px 20px;\n            text-align: center;\n            color: white;\n        }\n        .cta h2 { font-size: 2.5rem; margin-bottom: 1rem; }\n        .cta p { font-size: 1.1rem; margin-bottom: 2rem; opacity: 0.95; }\n\n        footer {\n            background: rgba(255,255,255,0.9);\n            padding: 2rem 20px;\n            text-align: center;\n            color: #666;\n            font-size: 0.9rem;\n        }\n\n        @media (max-width: 768px) {\n            .hero h1 { font-size: 2rem; }\n            .nav-links { display: none; }\n            .hero-actions { flex-direction: column; align-items: center; }\n        }\n    </style>\n</head>\n<body>\n\n    <header>\n        <div class=\"nav\">\n            <a href=\"#\" class=\"logo\">Logzz<span>02</span></a>\n            <ul class=\"nav-links\">\n                <li><a href=\"#produtores\">Produtores</a></li>\n                <li><a href=\"#fornecedores\">Fornecedores</a></li>\n                <li><a href=\"#afiliados\">Afiliados</a></li>\n                <li><a href=\"login.html\">Entrar</a></li>\n                <li><a href=\"cadastro.html\">Cadastre-se</a></li>\n                <li><a href=\"admin-configuracoes.html\">Admin</a></li>\n            </ul>\n        </div>\n    </header>\n\n    <section class=\"hero\">\n        <h1>Venda mais com <span>Logzz</span></h1>\n        <p>Plataforma completa de afiliados para produtores, fornecedores e afiliados. Banco de dados na <strong>Neon</strong> e código no <strong>GitHub</strong>.</p>\n        <div class=\"hero-actions\">\n            <a href=\"#cadastro\" class=\"btn-primary\">Começar agora</a>\n            <a href=\"#recursos\" class=\"btn-outline\">Ver recursos</a>\n        </div>\n    </section>\n\n    <section id=\"recursos\" class=\"features\">\n        <h2 class=\"section-title\">Recursos para <span>todos</span></h2>\n        <div class=\"features-grid\">\n            <div class=\"feature-card\">\n                <span class=\"feature-icon\">🏭</span>\n                <h3>Produtores</h3>\n                <p>Cadastre seus produtos, gerencie estoque e acompanhe vendas em tempo real.</p>\n            </div>\n            <div class=\"feature-card\">\n                <span class=\"feature-icon\">🏢</span>\n                <h3>Fornecedores</h3>\n                <p>Disponibilize produtos para revenda e conecte-se com produtores e afiliados.</p>\n            </div>\n            <div class=\"feature-card\">\n                <span class=\"feature-icon\">🤝</span>\n                <h3>Afiliados</h3>\n                <p>Divulgue produtos e ganhe comissões por cada venda gerada pelo seu link.</p>\n            </div>\n            <div class=\"feature-card\">\n                <span class=\"feature-icon\">💳</span>\n                <h3>Pagamentos</h3>\n                <p>Integração com gateways de pagamento para receber comissões automaticamente.</p>\n            </div>\n            <div class=\"feature-card\">\n                <span class=\"feature-icon\">📊</span>\n                <h3>Relatórios</h3>\n                <p>Dashboards com vendas, cliques, conversões e comissões por período.</p>\n            </div>\n            <div class=\"feature-card\">\n                <span class=\"feature-icon\">🔐</span>\n                <h3>API Logzz</h3>\n                <p>Integre seus dados com a API oficial do Logzz para sincronizar produtos e vendas.</p>\n            </div>\n        </div>\n    </section>\n\n    <section class=\"cta\">\n        <h2>Pronto para começar?</h2>\n        <p>Crie sua conta grátis e comece a vender hoje mesmo.</p>\n        <a href=\"cadastro.html\" class=\"btn-primary\" style=\"background: #ffd700; color: #333;\">Criar conta grátis</a>\n    </section>\n\n    <footer>\n        <p>&copy; 2026 Logzz02 — Sistema de Afiliados, Produtores e Fornecedores. Site e API no Cloudflare (logzz02).</p>\n    </footer>\n\n</body>\n</html>","vendas":"<!DOCTYPE html>\n<html lang=\"pt-BR\">\n<head>\n<meta charset=\"UTF-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n<title>Casa Prática — Aspirador de Pó Portátil e Progressiva Vegetal Creme | Pague na entrega</title>\n<meta name=\"description\" content=\"Aspirador de Pó Portátil por R$ 139,99 e Progressiva Vegetal Creme por R$ 150,00, com frete grátis e pagamento na entrega pelo checkout Logzz.\">\n<style>\n*{margin:0;padding:0;box-sizing:border-box}\n:root{--verde:#137547;--verde-escuro:#0d5c37;--escuro:#1d3557;--cinza:#5b6572;--fundo:#f6f8f7;--borda:#e2e8e4}\nbody{font-family:system-ui,-apple-system,\"Segoe UI\",Roboto,Arial,sans-serif;line-height:1.6;color:#222;background:var(--fundo)}\n.topo{background:var(--verde);color:#fff;text-align:center;padding:10px 16px;font-weight:700}\nheader{background:#fff;border-bottom:1px solid var(--borda)}\n.header-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;justify-content:space-between;align-items:center;gap:16px}\n.logo{font-weight:800;font-size:1.4rem;color:var(--escuro)}.logo span{color:var(--verde)}\nnav a{margin-left:20px;color:var(--cinza);font-weight:600;text-decoration:none}\n.hero{background:#fff;text-align:center;padding:48px 20px 32px}\n.selo{display:inline-block;background:#fff3cd;color:#856404;border:1px solid #ffeaa7;border-radius:20px;padding:6px 14px;font-weight:700;font-size:.9rem;margin-bottom:16px}\nh1{font-size:clamp(1.9rem,5vw,2.8rem);color:var(--escuro);line-height:1.15;margin-bottom:14px}h1 b{color:var(--verde)}\n.sub{color:var(--cinza);font-size:clamp(1rem,2.5vw,1.2rem);max-width:720px;margin:0 auto}\n.confianca{display:flex;gap:12px;justify-content:center;flex-wrap:wrap;margin-top:26px}\n.confianca span{background:#eef7f1;color:var(--verde-escuro);border:1px solid #cfe8d8;border-radius:20px;padding:8px 16px;font-weight:700;font-size:.9rem}\nsection{padding:44px 20px}.container{max-width:1100px;margin:0 auto}\n.produtos{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:24px}\n.produto{background:#fff;border:1px solid var(--borda);border-radius:16px;padding:28px 24px;box-shadow:0 4px 20px rgba(0,0,0,.06);display:flex;flex-direction:column}\n.tag{align-self:flex-start;background:#eef7f1;color:var(--verde-escuro);font-weight:700;font-size:.85rem;border-radius:20px;padding:4px 12px;margin-bottom:14px}\n.produto h2{color:var(--escuro);font-size:1.6rem;line-height:1.25;margin-bottom:10px}\n.produto p{color:var(--cinza);margin-bottom:14px}\n.produto ul{list-style:none;margin-bottom:18px}.produto li{padding:6px 0 6px 28px;position:relative}\n.produto li::before{content:\"✓\";position:absolute;left:0;color:var(--verde);font-weight:800}\n.preco{font-size:2.2rem;font-weight:800;color:var(--verde);line-height:1.1}\n.preco-nota{color:var(--cinza);font-size:.95rem;margin:4px 0 18px}\n.cta{display:block;text-align:center;background:var(--verde);color:#fff;text-decoration:none;font-weight:800;font-size:1.1rem;padding:16px 20px;border-radius:12px;margin-top:auto}\n.cta:hover{background:var(--verde-escuro)}\n.cta-nota{text-align:center;color:var(--cinza);font-size:.85rem;margin-top:10px}\n.como{background:#fff;border-top:1px solid var(--borda);border-bottom:1px solid var(--borda)}\n.como h2,.duvidas h2{text-align:center;color:var(--escuro);font-size:clamp(1.6rem,4vw,2.1rem);margin-bottom:28px}\n.passos{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}\n.passo{text-align:center;padding:22px;border:1px solid var(--borda);border-radius:12px;background:var(--fundo)}\n.num{display:inline-block;width:36px;height:36px;line-height:36px;border-radius:50%;background:var(--verde);color:#fff;font-weight:800;margin-bottom:12px}\n.passo h3{color:var(--escuro);margin-bottom:8px}.passo p{color:var(--cinza);font-size:.95rem}\n.duvidas details{background:#fff;border:1px solid var(--borda);border-radius:12px;padding:16px 20px;margin-bottom:12px}\n.duvidas summary{font-weight:700;color:var(--escuro);cursor:pointer}\n.duvidas details p{color:var(--cinza);margin-top:10px}\nfooter{text-align:center;color:var(--cinza);font-size:.9rem;padding:28px 20px 40px}\n@media(max-width:640px){nav{display:none}.header-inner{justify-content:center}}\n</style>\n</head>\n<body>\n<div class=\"topo\">Frete grátis &middot; Você só paga quando o produto chegar</div>\n<header><div class=\"header-inner\"><div class=\"logo\">Casa <span>Prática</span></div>\n<nav><a href=\"#produtos\">Produtos</a><a href=\"#como-funciona\">Como funciona</a><a href=\"#duvidas\">Dúvidas</a></nav></div></header>\n<div class=\"hero\">\n<span class=\"selo\">Pagamento na entrega</span>\n<h1>Peça agora e <b>pague só na entrega</b></h1>\n<p class=\"sub\">Dois produtos com frete grátis e checkout da Logzz. Você faz o pedido online e paga quando receber, sem pagar nada adiantado aqui nesta página.</p>\n<div class=\"confianca\"><span>✓ Frete grátis</span><span>✓ Pague na entrega</span><span>✓ Checkout Logzz</span></div>\n</div>\n<section id=\"produtos\"><div class=\"container\"><div class=\"produtos\">\n<article class=\"produto\" id=\"aspirador\">\n<span class=\"tag\">Para a casa</span>\n<h2>Aspirador de Pó Portátil</h2>\n<p>Um aspirador portátil para a limpeza do dia a dia. Veja a descrição completa do produto no checkout da Logzz antes de confirmar.</p>\n<ul><li>Formato portátil, fácil de guardar</li><li>Frete grátis</li><li>Pagamento na entrega</li></ul>\n<div class=\"preco\">R$ 139,99</div>\n<p class=\"preco-nota\">1 unidade &middot; frete grátis &middot; pague na entrega</p>\n<a class=\"cta\" href=\"https://entrega.logzz.com.br/pay/memgnygdg/oxnro-1-unidade\" rel=\"noopener\">Pedir o Aspirador — pagar na entrega</a>\n<p class=\"cta-nota\">Você será levado ao checkout da Logzz para confirmar o pedido.</p>\n</article>\n<article class=\"produto\" id=\"progressiva\">\n<span class=\"tag\">Para o cabelo</span>\n<h2>Progressiva Vegetal Creme</h2>\n<p>Creme de progressiva vegetal para cuidar dos fios em casa, seguindo as orientações do fabricante no checkout e na embalagem.</p>\n<ul><li>Progressiva em creme, de origem vegetal</li><li>Frete grátis</li><li>Pagamento na entrega</li></ul>\n<div class=\"preco\">R$ 150,00</div>\n<p class=\"preco-nota\">Frete grátis &middot; pague na entrega</p>\n<a class=\"cta\" href=\"https://entrega.logzz.com.br/pay/memknl6wl/nova-oferta--01-prog-sem-entrega-garantida-1907\" rel=\"noopener\">Pedir a Progressiva — pagar na entrega</a>\n<p class=\"cta-nota\">Você será levado ao checkout da Logzz para confirmar o pedido.</p>\n</article>\n</div></div></section>\n<section class=\"como\" id=\"como-funciona\"><div class=\"container\">\n<h2>Como funciona</h2>\n<div class=\"passos\">\n<div class=\"passo\"><span class=\"num\">1</span><h3>Escolha o produto</h3><p>Clique no botão do produto que você quer. O pedido é feito no checkout da Logzz.</p></div>\n<div class=\"passo\"><span class=\"num\">2</span><h3>Confirme o pedido</h3><p>Preencha seus dados de entrega no checkout e confira o valor total antes de confirmar.</p></div>\n<div class=\"passo\"><span class=\"num\">3</span><h3>Pague na entrega</h3><p>O produto é entregue no endereço informado e o pagamento é feito na entrega, nas condições mostradas no checkout.</p></div>\n</div></div></section>\n<section class=\"duvidas\" id=\"duvidas\"><div class=\"container\">\n<h2>Dúvidas frequentes</h2>\n<details><summary>Preciso pagar alguma coisa agora?</summary><p>Não nesta página. O pedido é confirmado no checkout da Logzz e o pagamento é feito na entrega, nas condições apresentadas lá.</p></details>\n<details><summary>O frete é grátis mesmo?</summary><p>Sim, os dois produtos desta página estão com frete grátis. Confira sempre o valor total no checkout antes de confirmar o pedido.</p></details>\n<details><summary>Qual é o preço de cada produto?</summary><p>Aspirador de Pó Portátil: R$ 139,99 (1 unidade). Progressiva Vegetal Creme: R$ 150,00. Os dois com frete grátis e pagamento na entrega.</p></details>\n<details><summary>Onde vejo os detalhes completos do produto?</summary><p>No checkout da Logzz de cada produto, ao clicar no botão de pedido. Lá estão a descrição completa e as condições de entrega e de pagamento.</p></details>\n</div></section>\n<footer>\n<p>Casa Prática &middot; Pedidos e pagamento processados pela Logzz no checkout de cada produto.</p>\n<p>Confira preço, condições de entrega e de pagamento no checkout antes de confirmar.</p>\n</footer>\n</body>\n</html>\n","admin":"<!doctype html>\n<html lang=\"pt-BR\"><head><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Admin — Configurações — Logzz02</title>\n<style>\nbody{font-family:system-ui,sans-serif;max-width:760px;margin:24px auto;padding:0 16px;color:#111}\n.cartao{border:1px solid #ccc;border-radius:10px;padding:16px;margin:14px 0}\n.estado{font-weight:600}.ok{color:#137333}.falta{color:#b3261e}\ninput{width:100%;padding:10px;margin:8px 0;box-sizing:border-box}\nbutton{padding:10px 18px;cursor:pointer}\n#msg{white-space:pre-wrap;border:1px solid #999;border-radius:8px;padding:12px;display:none;user-select:text}\na{color:#0b57d0}\n</style></head><body>\n<h1>Admin — Configurações — Logzz02</h1>\n<p>Cole cada chave na sua caixa e clique no Salvar dela, uma por vez.\nO valor fica guardado na tabela <b>Configurar</b> do banco deste projeto e\n<b>nunca aparece de volta na tela</b> — aqui só mostra “configurada” ou “não configurada”.</p>\n<p>O estado abaixo já vem do banco: chave <b>“Configurada ✓”</b> não\nprecisa ser colada de novo — cole só se for trocar o valor.</p>\n<p><label>Token do Admin (só para salvar ou aplicar; ver o estado não precisa):\n<input id=\"token\" type=\"password\" autocomplete=\"off\"></label>\n<button onclick=\"carregar()\">Abrir</button></p>\n<div id=\"msg\"></div><div id=\"lista\"></div>\n\n<div class=\"cartao\" id=\"cartao-modo\"><h3>Desenvolvimento / Produção</h3>\n<p id=\"modo-texto\">Conferindo o modo…</p>\n<p><button id=\"acesso-direto\" hidden>Acesso direto (desenvolvimento) — entrar sem senha</button></p>\n<p><label><input type=\"checkbox\" id=\"interruptor-producao\" style=\"width:auto\">\n<b>Desenvolvimento acabou / produção</b> — ligue quando for vender:\no acesso direto some e a senha/token passa a ser exigida.</label></p>\n<p><small>O interruptor só muda com o Token do Admin (letra A) colado\nacima. Salvar chave e aplicar também continuam pedindo o token,\nmesmo em desenvolvimento.</small></p></div>\n<div class=\"cartao\"><h3>Aplicar nas plataformas</h3>\n<p>Com as chaves A, B, D e E salvas, este botão grava os segredos no\nCloudflare automaticamente — você não precisa cadastrar nada lá na mão.</p>\n<button onclick=\"aplicar()\">Aplicar nas plataformas</button></div>\n<script>\nconst apiBase = new URLSearchParams(location.search).get('api')\n  || localStorage.getItem('api_configurar') || window.API_URL || '';\nif (apiBase) localStorage.setItem('api_configurar', apiBase);\nconst api = apiBase + '/api/configurar';\nconst cab = () => ({ 'Content-Type': 'application/json',\n  'X-Admin-Token': document.getElementById('token').value });\nfunction mostrar(texto, sucesso) {\n  const m = document.getElementById('msg');\n  m.style.display = 'block'; m.textContent = texto;\n  if (sucesso) setTimeout(() => { m.style.display = 'none'; }, 6000);\n  // erro fica fixo e selecionável, para copiar e colar de volta\n}\nasync function carregar() {\n  const r = await fetch(api, { headers: cab() });\n  const d = await r.json().catch(() => ({}));\n  if (!r.ok) return mostrar('Erro: ' + (d.erro || r.status), false);\n  if (d.exigeTokenParaSalvar) mostrar('Estado carregado do banco. ' +\n    'Para salvar ou aplicar, cole o Token do Admin (letra A) acima.', false);\n  document.getElementById('lista').innerHTML = d.chaves.map((c) => `\n    <div class=\"cartao\">\n      <h3>${c.letra}) ${c.nome}</h3>\n      <p>${c.rotulo}</p>\n      <p class=\"estado ${c.configurada ? 'ok' : 'falta'}\">${c.configurada ? 'Configurada ✓' : 'Não configurada'}</p>\n      <p><b>Onde pegar:</b> ${c.ondePegar} ${c.link ? `<a href=\"${c.link}\" target=\"_blank\" rel=\"noopener\">abrir</a>` : ''}</p>\n      <input id=\"campo-${c.nome}\" type=\"${c.segredo ? 'password' : 'text'}\" autocomplete=\"off\"\n             placeholder=\"${c.configurada ? 'Já configurada — cole só se for trocar' : 'Cole aqui o valor de ' + c.nome}\">\n      <button onclick=\"salvar('${c.nome}')\">Salvar ${c.letra})</button>\n    </div>`).join('');\n}\nasync function salvar(nome) {\n  const campo = document.getElementById('campo-' + nome);\n  const r = await fetch(api, { method: 'POST', headers: cab(),\n    body: JSON.stringify({ nome, valor: campo.value }) });\n  const d = await r.json().catch(() => ({}));\n  if (!r.ok) return mostrar('Erro: ' + (d.erro || r.status), false);\n  campo.value = ''; mostrar(d.mensagem, true); carregar();\n}\nasync function aplicar() {\n  const r = await fetch(api + '/aplicar', { method: 'POST', headers: cab(), body: '{}' });\n  const d = await r.json().catch(() => ({}));\n  mostrar(r.ok ? d.mensagem : 'Erro: ' + (d.erro || r.status), r.ok);\n}\ncarregar();\n</script>\n<script>\n// Modo desenvolvimento/produção (padrão 27/12/2026): acesso direto\n// sem senha em desenvolvimento; interruptor só com token Admin.\nconst baseModo = (new URLSearchParams(location.search).get('api')\n  || localStorage.getItem('api_configurar') || window.API_URL || '');\nasync function carregarModo() {\n  try {\n    const r = await fetch(baseModo + '/api/modo');\n    const d = await r.json();\n    document.getElementById('interruptor-producao').checked = !!d.producao;\n    document.getElementById('acesso-direto').hidden = !d.acessoDireto;\n    document.getElementById('modo-texto').textContent = d.producao\n      ? 'Modo PRODUÇÃO: acesso direto desligado, senha/token exigidos.'\n      : 'Modo DESENVOLVIMENTO: acesso direto sem senha liberado' +\n        (sessionStorage.getItem('acesso_desenvolvimento') ? ' (ativo nesta aba).' : '.');\n  } catch (e) { /* API antiga sem /api/modo: cartão fica neutro */ }\n}\ndocument.getElementById('acesso-direto').onclick = async () => {\n  const r = await fetch(baseModo + '/api/acesso-direto',\n    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });\n  const d = await r.json().catch(() => ({}));\n  if (!r.ok) return mostrar('Erro: ' + (d.erro || r.status), false);\n  sessionStorage.setItem('acesso_desenvolvimento', d.acesso);\n  mostrar(d.mensagem, true); carregarModo();\n};\ndocument.getElementById('interruptor-producao').onchange = async (ev) => {\n  const producao = ev.target.checked;\n  if (!confirm(producao\n    ? 'Ligar PRODUÇÃO? O acesso direto some na hora e a senha/token passa a ser exigida.'\n    : 'Voltar para DESENVOLVIMENTO? O botão de acesso direto sem senha volta.')) {\n    ev.target.checked = !producao; return;\n  }\n  const r = await fetch(baseModo + '/api/modo', { method: 'POST',\n    headers: cab(), body: JSON.stringify({ producao }) });\n  const d = await r.json().catch(() => ({}));\n  if (!r.ok) { ev.target.checked = !producao;\n    return mostrar('Erro: ' + (d.erro || r.status), false); }\n  if (producao) sessionStorage.removeItem('acesso_desenvolvimento');\n  mostrar(d.mensagem, true); carregarModo();\n};\ncarregarModo();\n</script>\n<script>\n// Olhinho mostrar/ocultar senha — padrão Renato (27/12/2026):\n// todo campo de senha (login, token Admin, chave A–F, credencial)\n// ganha um botão de olho ao lado para conferir o que foi digitado/\n// colado. Mostra só o que a pessoa acabou de digitar na caixa —\n// valor já salvo nunca volta do servidor, então nunca aparece aqui.\n//\n// Uso: incluir este script na página (ou embutir o código) e pronto:\n// ele liga sozinho, inclusive em campos criados depois (telas que\n// desenham formulários por JavaScript), via MutationObserver.\n// Manual: window.Olhinho.ligar(raizOpcional).\n(function () {\n  'use strict';\n  var OLHO = '<svg viewBox=\"0 0 24 24\" width=\"18\" height=\"18\" fill=\"none\" ' +\n    'stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" ' +\n    'stroke-linejoin=\"round\" aria-hidden=\"true\">' +\n    '<path d=\"M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z\"/>' +\n    '<circle cx=\"12\" cy=\"12\" r=\"3\"/></svg>';\n  var OLHO_FECHADO = '<svg viewBox=\"0 0 24 24\" width=\"18\" height=\"18\" ' +\n    'fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" ' +\n    'stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\">' +\n    '<path d=\"M17.94 17.94A10.6 10.6 0 0 1 12 19c-7 0-11-7-11-7a17.6 ' +\n    '17.6 0 0 1 4.06-4.94M9.9 4.24A9.5 9.5 0 0 1 12 5c7 0 11 7 11 7a17.7 ' +\n    '17.7 0 0 1-2.16 3.19M14.12 14.12A3 3 0 1 1 9.88 9.88\"/>' +\n    '<line x1=\"1\" y1=\"1\" x2=\"23\" y2=\"23\"/></svg>';\n\n  function estilo() {\n    if (document.getElementById('olhinho-estilo')) return;\n    var s = document.createElement('style');\n    s.id = 'olhinho-estilo';\n    s.textContent =\n      '.campo-senha{position:relative;display:block;flex:1}' +\n      '.campo-senha>input{width:100%;box-sizing:border-box;padding-right:42px}' +\n      '.olhinho{position:absolute;right:4px;top:50%;transform:translateY(-50%);' +\n      'background:none;border:0;cursor:pointer;padding:6px;line-height:0;' +\n      'color:inherit;opacity:.75;border-radius:6px}' +\n      '.olhinho:hover{opacity:1}';\n    document.head.appendChild(s);\n  }\n\n  function ligarUm(campo) {\n    if (!campo || campo.dataset.olhinho) return;\n    campo.dataset.olhinho = '1';\n    estilo();\n    var caixa = document.createElement('span');\n    caixa.className = 'campo-senha';\n    campo.parentNode.insertBefore(caixa, campo);\n    caixa.appendChild(campo);\n    var botao = document.createElement('button');\n    botao.type = 'button';\n    botao.className = 'olhinho';\n    botao.innerHTML = OLHO;\n    botao.title = 'Mostrar senha';\n    botao.setAttribute('aria-label', 'Mostrar senha');\n    botao.onclick = function () {\n      var mostrar = campo.type === 'password';\n      campo.type = mostrar ? 'text' : 'password';\n      botao.innerHTML = mostrar ? OLHO_FECHADO : OLHO;\n      botao.title = mostrar ? 'Ocultar senha' : 'Mostrar senha';\n      botao.setAttribute('aria-label', botao.title);\n      campo.focus();\n    };\n    caixa.appendChild(botao);\n  }\n\n  function ligar(raiz) {\n    (raiz || document).querySelectorAll('input[type=\"password\"]')\n      .forEach(ligarUm);\n  }\n\n  function iniciar() {\n    ligar(document);\n    new MutationObserver(function () { ligar(document); })\n      .observe(document.body, { childList: true, subtree: true });\n  }\n  if (document.readyState === 'loading')\n    document.addEventListener('DOMContentLoaded', iniciar);\n  else iniciar();\n\n  window.Olhinho = { ligar: ligar };\n})();\n\n</script>\n</body></html>\n"};
 __config.objetos = { Produtos: { listar: { publico: true, descricao: "Produtos do catálogo Logzz02 (Neon Logzz)", executar: async ({ sql, args }) => sql(
         'select id, nome, descricao, preco, preco_promocional, estoque,' +
         ' categoria, imagem_url, ativo, comissao_percentual' +
@@ -741,5 +988,5 @@ __config.objetos = { Produtos: { listar: { publico: true, descricao: "Produtos d
           ' coalesce(sum(valor),0) as valor_total from comissoes', []);
         return { vendas: vendas[0], comissoes: comissoes[0] };
       } } } };
-const __tratar = __generica.criarManipuladorSite(__config, { criarApi: __nucleo.criarApi, criarConfigurar: __configurar.criarConfigurar, lojaSql: __configurar.lojaSql, sqlNeon: __neon.sqlNeon });
+const __tratar = __generica.criarManipuladorSite(__config, { criarApi: __nucleo.criarApi, criarConfigurar: __configurar.criarConfigurar, lojaSql: __configurar.lojaSql, sqlNeon: __neon.sqlNeon, criarAcesso: __acesso.criarAcesso });
 export default { fetch: (req, env) => __tratar(req, env) };
