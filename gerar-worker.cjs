@@ -10,7 +10,7 @@ const path = require('path');
 const { montarWorker } = require('./framework-renato/api/servidor.cjs');
 const { objetos } = require('./objetos.cjs');
 
-const VERSAO = '0.3.0';
+const VERSAO = '0.4.0';
 const ler = (p) => fs.readFileSync(path.join(__dirname, p), 'utf8');
 
 // Serializa o registro de objetos como código (função não vai em JSON).
@@ -34,6 +34,7 @@ const config = {
   servico: 'logzz02',
   versao: VERSAO,
   urlSite: 'https://logzz02.linkportal.workers.dev/',
+  codigoZip: 'https://github.com/linkportal/logzz02/archive/refs/heads/main.zip',
   // usuarios/users (senha/CPF) fora da API; configurar sempre bloqueada.
   tabelas: ['produtos', 'links_afiliado', 'vendas', 'comissoes',
     'configuracao_empresa', 'settings'],

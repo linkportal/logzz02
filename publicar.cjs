@@ -8,7 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
 
-const CONFIG_PUB = {"raiz": __dirname, "configurar": "framework-renato/api/configurar.cjs", "neon": "framework-renato/api/neon.cjs", "neonAjudante": "../framework-renato/ferramentas/neon-conector.py", "neonProjetoId": "sparkling-moon-91414118", "neonProjeto": "Logzz", "neonBanco": "neondb", "worker": "logzz02", "versao": "0.3.0", "url": "https://logzz02.linkportal.workers.dev", "paginasConferir": ["/admin"]};
+const CONFIG_PUB = {"raiz": __dirname, "configurar": "framework-renato/api/configurar.cjs", "neon": "framework-renato/api/neon.cjs", "neonAjudante": "../framework-renato/ferramentas/neon-conector.py", "neonProjetoId": "sparkling-moon-91414118", "neonProjeto": "Logzz", "neonBanco": "neondb", "worker": "logzz02", "versao": "0.4.0", "url": "https://logzz02.linkportal.workers.dev", "paginasConferir": ["/admin"]};
 const RAIZ = CONFIG_PUB.raiz;
 const { descriptografar } = require(path.join(RAIZ, CONFIG_PUB.configurar));
 const { sqlNeon } = require(path.join(RAIZ, CONFIG_PUB.neon));
@@ -135,6 +135,29 @@ async function principal() {
   const cabDev = { 'Content-Type': 'application/json',
     'X-Acesso-Desenvolvimento': diretoDados.acesso };
 
+  // Backup padrão Motos03 ao vivo: status/diagnose com o passe de
+  // desenvolvimento (contagens só; nenhum dado pessoal no log) e
+  // recusa sem Admin. Export de verdade é o pacote completo.
+  const semAdmin = await fetch(url + '/api/backup', { method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'status' }) });
+  console.log('backup sem Admin (esperado 401): HTTP ' + semAdmin.status);
+  if (semAdmin.status !== 401) throw new Error('backup abriu sem Admin!');
+  const bk = await fetch(url + '/api/backup', { method: 'POST',
+    headers: cabDev, body: JSON.stringify({ action: 'status' }) });
+  const bkDados = await bk.json();
+  console.log('backup status ao vivo: HTTP ' + bk.status + ' tabelas=' +
+    bkDados.total_tables + ' registros=' + bkDados.total_rows +
+    ' vencido=' + bkDados.vencido + ' ultimo=' +
+    (bkDados.ultimo_backup ? bkDados.ultimo_backup.at : 'nunca'));
+  if (!bk.ok || !bkDados.total_tables ||
+      bkDados.tables.some((t) => t.table === 'configurar'))
+    throw new Error('backup status falhou: ' + JSON.stringify(bkDados));
+  const zip = await fetch(url + '/api/backup/codigo',
+    { redirect: 'manual' });
+  console.log('backup código zip (esperado 302): HTTP ' + zip.status);
+  if (zip.status !== 302) throw new Error('zip do código não redirecionou');
+
   // Segredo não enfraquece: passe de desenvolvimento não salva chave
   // nem muda o interruptor.
   const salvar = await fetch(url + '/api/configurar', { method: 'POST',
@@ -156,7 +179,8 @@ async function principal() {
     const html = await (await fetch(url + pagina)).text();
     console.log('página ' + pagina + ': olhinho=' + html.includes('olhinho') +
       ' acesso-direto=' + html.includes('acesso-direto') +
-      ' interruptor=' + html.includes('interruptor-producao'));
+      ' interruptor=' + html.includes('interruptor-producao') +
+      ' backup=' + html.includes('cartao-backup'));
   }
   console.log('Verificação ao vivo OK — ' + CONFIG_PUB.worker + ' ' +
     CONFIG_PUB.versao);

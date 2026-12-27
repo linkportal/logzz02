@@ -1,0 +1,9 @@
+# Worker oficial do Logzz02 (site + API no mesmo Worker, sem "-api").
+# Publicação normal é pela automação (node gerar-worker.cjs &&
+# node publicar.cjs), preservando os secrets DATABASE_URL/ADMIN_TOKEN.
+# Este arquivo documenta o Worker para um deploy manual equivalente:
+#   npx wrangler deploy
+name = "logzz02"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+workers_dev = true

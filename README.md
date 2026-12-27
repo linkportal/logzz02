@@ -1,4 +1,4 @@
-# Logzz02 — site + API (0.3.0)
+# Logzz02 — site + API (0.4.0)
 
 - Site e API no mesmo endereço: https://logzz02.linkportal.workers.dev/
   (index, /vendas/, /admin-configuracoes.html e /api/*), Worker `logzz02`
@@ -48,3 +48,20 @@ Admin (letra A) ou login de administrador; salvar chave, aplicar,
 redefinir senha e gerenciar usuários continuam exigindo token/senha
 real mesmo em desenvolvimento. Modo persistido na `configurar`
 (`MODO_PRODUCAO`, desligado por padrão). Acesso direto e interruptor na tela Admin de Configurações (`/admin`). Republicar: `node gerar-worker.cjs && node publicar.cjs`.
+
+## v0.4.0 (27/12/2026) — Backup padrão Motos03
+
+Cartão **Backup** no Admin (`/admin`) + rota `POST /api/backup`
+(`framework-renato/api/backup.cjs`): exporta todas as tabelas de
+dados do Neon Logzz menos `configurar` (chaves A–F) e credenciais
+(colunas de senha/token, sessões, settings com cara de segredo);
+restaura por id sem apagar nada (senha atual nunca sobrescrita,
+usuário novo nasce sem senha utilizável); status com contagens e
+aviso quando o último backup passou de 7 dias
+(`settings/backup_last_export`); botão "Baixar código (.zip)" do
+GitHub (`GET /api/backup/codigo` redireciona). Acesso: token Admin
+ou acesso direto em desenvolvimento; produção só token. Pacote
+completo (BD + zip + schema + COMO-RESTAURAR + manifesto) na
+máquina do Renato em `Logzz02\_Bak\backup-completo-2026-12-27\`.
+Testes: `node test/teste-backup.cjs`. Republicar:
+`node gerar-worker.cjs && node publicar.cjs`.

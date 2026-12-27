@@ -1,4 +1,4 @@
-// logzz02 Worker 0.3.0 — gerado pelo framework-renato (api/servidor.cjs). Não edite aqui.
+// logzz02 Worker 0.4.0 — gerado pelo framework-renato (api/servidor.cjs). Não edite aqui.
 const __neon = (() => {
 // Cliente Neon Postgres via endpoint SQL HTTP — sem dependências.
 // Mesmo código no Node local e no Cloudflare Worker.
@@ -467,6 +467,382 @@ function criarAcesso(opcoes) {
 
 return { criarAcesso };
 })();
+const __backup = (() => {
+// Backup do banco + código — padrão Renato (Motos03, 27/12/2026),
+// igual em todos os projetos:
+//
+// - Exporta TODAS as tabelas de dados do Neon deste projeto, menos
+//   `configurar`/`configuracoes` (chaves A–F nunca vão no arquivo;
+//   recadastrar em Admin → Configurações) e menos credenciais:
+//   colunas de senha/token (password, senha_hash etc.) ficam fora,
+//   tabelas de sessão ficam fora e, na `settings`, chave com cara de
+//   segredo fica fora.
+// - Restaura por id (chave primária) SEM apagar nada: registro que já
+//   existe é atualizado nos campos do arquivo (senha atual nunca é
+//   sobrescrita), registro novo entra; usuário novo restaurado nasce
+//   sem senha utilizável e precisa redefinir a senha.
+// - A tela avisa quando o último backup passou de 7 dias (ou nunca
+//   foi feito): a data fica em settings/backup_last_export.
+// - "Baixar código (.zip)" aponta para o zip do repositório GitHub
+//   (versão publicada), como no Motos03.
+// - Acesso: quem chama decide em `autorizar(req, env)` — token Admin
+//   de verdade OU acesso direto de desenvolvimento; em produção o
+//   acesso direto não vale e só o token (ou login Admin) entra.
+//
+// Rotas (criarBackup(...).tratar):
+//   POST /api/backup {action:'status'|'diagnose'} -> contagens,
+//        último backup, vencido (>=7 dias), zip do código
+//   POST /api/backup {action:'export'}  -> payload completo + resumo
+//   POST /api/backup {action:'import', payload} -> restaura por id
+//   GET  /api/backup/codigo -> redireciona para o zip do GitHub
+// Uma consulta só por ação de leitura, para não estourar o limite de
+// subrequests do Worker.
+'use strict';
+
+const TABELAS_FORA = ['configurar', 'configuracoes', 'sessoes', 'sessions'];
+const COLUNA_CREDENCIAL =
+  /^(password|senha|senha_hash|password_hash|token|access_token|refresh_token|secret|api_key|chave_secreta)$/i;
+const CHAVE_SECRETA_SETTINGS =
+  '(secret|token|senha|password|api[_-]?key|chave)';
+const IDENT = /^[a-z_][a-z0-9_]*$/;
+const SENHA_RESTAURADA = 'backup-sem-senha-redefinir';
+
+function criarBackup(config) {
+  const servico = config.servico || 'projeto';
+  const sql = config.sql; // (env, query, params) -> rows
+  const autorizar = config.autorizar;
+  const tabelasFora = new Set([...TABELAS_FORA, ...(config.tabelasFora || [])]);
+  const codigoZip = config.codigoZip || null;
+
+  const erro = (status, msg) => Object.assign(new Error(msg), { status });
+  function json(status, corpo) {
+    return new Response(JSON.stringify(corpo), {
+      status,
+      headers: { 'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Headers':
+          'Content-Type, Authorization, X-Admin-Token, X-Acesso-Desenvolvimento, X-Acesso-Direto',
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS' },
+    });
+  }
+
+  // Estrutura atual do banco: tabelas de dados, colunas, chave
+  // primária e dependências (FK) para restaurar na ordem certa.
+  async function estrutura(env) {
+    const colunas = await sql(env,
+      'select table_name, column_name, data_type, is_nullable, ' +
+      'column_default from information_schema.columns ' +
+      "where table_schema = 'public' order by table_name, ordinal_position",
+      []);
+    const pks = await sql(env,
+      'select tc.table_name, kcu.column_name from ' +
+      'information_schema.table_constraints tc join ' +
+      'information_schema.key_column_usage kcu on ' +
+      'kcu.constraint_name = tc.constraint_name and ' +
+      'kcu.table_schema = tc.table_schema where ' +
+      "tc.constraint_type = 'PRIMARY KEY' and tc.table_schema = 'public' " +
+      'order by tc.table_name, kcu.ordinal_position', []);
+    const fks = await sql(env,
+      'select tc.table_name as tabela, ccu.table_name as depende_de from ' +
+      'information_schema.table_constraints tc join ' +
+      'information_schema.constraint_column_usage ccu on ' +
+      'ccu.constraint_name = tc.constraint_name and ' +
+      'ccu.table_schema = tc.table_schema where ' +
+      "tc.constraint_type = 'FOREIGN KEY' and tc.table_schema = 'public'",
+      []).catch(() => []);
+    const tabelas = new Map();
+    for (const c of colunas) {
+      if (!IDENT.test(c.table_name) || tabelasFora.has(c.table_name)) continue;
+      if (!tabelas.has(c.table_name))
+        tabelas.set(c.table_name, { nome: c.table_name, colunas: [], pk: [],
+          dependeDe: new Set() });
+      tabelas.get(c.table_name).colunas.push(c);
+    }
+    for (const p of pks)
+      if (tabelas.has(p.table_name)) tabelas.get(p.table_name).pk.push(p.column_name);
+    for (const f of fks)
+      if (tabelas.has(f.tabela) && tabelas.has(f.depende_de) &&
+          f.tabela !== f.depende_de)
+        tabelas.get(f.tabela).dependeDe.add(f.depende_de);
+    return tabelas;
+  }
+
+  const colunasExportaveis = (t) => t.colunas
+    .map((c) => c.column_name)
+    .filter((c) => IDENT.test(c) && !COLUNA_CREDENCIAL.test(c));
+  const filtroSettings = (t) =>
+    (t.nome === 'settings' && t.colunas.some((c) => c.column_name === 'key'))
+      ? " where key !~* '" + CHAVE_SECRETA_SETTINGS + "'" : '';
+
+  async function contagens(env, tabelas) {
+    const lista = [...tabelas.values()];
+    if (!lista.length) return [];
+    const partes = lista.map((t) =>
+      "select '" + t.nome + "' as tabela, count(*)::int as n from " +
+      t.nome + filtroSettings(t));
+    const rows = await sql(env, partes.join(' union all '), []);
+    const mapa = new Map(rows.map((r) => [r.tabela, r.n]));
+    return lista.map((t) => ({ table: t.nome, count: mapa.get(t.nome) || 0 }));
+  }
+
+  async function ultimoBackup(env, tabelas) {
+    const t = tabelas.get('settings');
+    if (!t || !t.colunas.some((c) => c.column_name === 'key') ||
+        !t.colunas.some((c) => c.column_name === 'value')) return null;
+    try {
+      const rows = await sql(env,
+        "select value from settings where key = 'backup_last_export'", []);
+      if (!rows.length) return null;
+      const v = typeof rows[0].value === 'string'
+        ? JSON.parse(rows[0].value) : rows[0].value;
+      return v && v.at ? { at: String(v.at), rows: Number(v.rows || 0),
+        tables: Number(v.tables || 0) } : null;
+    } catch { return null; }
+  }
+
+  async function registrarExportacao(env, tabelas, info) {
+    const t = tabelas.get('settings');
+    if (!t || !t.colunas.some((c) => c.column_name === 'key') ||
+        !t.colunas.some((c) => c.column_name === 'value')) return;
+    const tipo = t.colunas.find((c) => c.column_name === 'value').data_type;
+    const cast = tipo === 'jsonb' || tipo === 'json' ? '::' + tipo : '';
+    try {
+      await sql(env,
+        'insert into settings (key, value) values ' +
+        "('backup_last_export', $1" + cast + ') on conflict (key) ' +
+        'do update set value = excluded.value',
+        [JSON.stringify(info)]);
+    } catch { /* informativo: não impede o backup */ }
+  }
+
+  function situacao(ultimo) {
+    const dias = ultimo
+      ? Math.floor((Date.now() - new Date(ultimo.at).getTime()) / 86400000)
+      : null;
+    return { ultimo_backup: ultimo, dias_desde_ultimo: dias,
+      vencido: dias === null || dias >= 7, aviso_dias: 7 };
+  }
+
+  async function diagnosticar(env) {
+    const tabelas = await estrutura(env);
+    const counts = await contagens(env, tabelas);
+    return { ok: true, servico, versao: config.versao || null,
+      tables: counts,
+      total_rows: counts.reduce((s, t) => s + t.count, 0),
+      total_tables: counts.length,
+      fora_do_arquivo: [...tabelasFora],
+      codigo_zip: codigoZip,
+      ...situacao(await ultimoBackup(env, tabelas)) };
+  }
+
+  async function exportar(env) {
+    const tabelas = await estrutura(env);
+    const lista = [...tabelas.values()];
+    if (!lista.length)
+      throw erro(502, 'Nenhuma tabela de dados encontrada para backup.');
+    const partes = lista.map((t) =>
+      "select '" + t.nome + "' as tabela, coalesce(json_agg(row_to_json(x))," +
+      "'[]'::json) as linhas from (select " +
+      colunasExportaveis(t).join(', ') + ' from ' + t.nome +
+      filtroSettings(t) + ') x');
+    const rows = await sql(env, partes.join(' union all '), []);
+    const tables = {};
+    const summary = {};
+    for (const r of rows) {
+      tables[r.tabela] = r.linhas || [];
+      summary[r.tabela] = tables[r.tabela].length;
+    }
+    const total = Object.values(summary).reduce((s, n) => s + n, 0);
+    const payload = {
+      app: servico + '-backup', version: 2,
+      created_at: new Date().toISOString(),
+      servico, versao_sistema: config.versao || null,
+      origem: 'Neon do projeto ' + servico + ' (banco atual do site)',
+      fora_do_arquivo: [
+        'configurar/configuracoes (chaves A–F: recadastrar em Admin → Configurações)',
+        'credenciais: colunas de senha/token e tabelas de sessão',
+        'settings: chaves com cara de segredo',
+      ],
+      summary, tables,
+    };
+    await registrarExportacao(env, tabelas,
+      { at: payload.created_at, rows: total, tables: lista.length });
+    return { ok: true, payload, summary, errors: {}, total_rows: total,
+      readable_tables: lista.length, total_tables: lista.length,
+      codigo_zip: codigoZip };
+  }
+
+  // Ordem de restauração: quem é referenciado entra primeiro.
+  function ordemRestauracao(tabelas, presentes) {
+    const ordem = [];
+    const feito = new Set();
+    const visitar = (nome, pilha) => {
+      if (feito.has(nome) || pilha.has(nome)) return;
+      pilha.add(nome);
+      const t = tabelas.get(nome);
+      if (t) for (const dep of t.dependeDe)
+        if (presentes.has(dep)) visitar(dep, pilha);
+      pilha.delete(nome);
+      feito.add(nome);
+      ordem.push(nome);
+    };
+    for (const nome of [...presentes].sort()) visitar(nome, new Set());
+    return ordem;
+  }
+
+  function prepararLinhas(t, linhas) {
+    const cols = new Set(t.colunas.map((c) => c.column_name));
+    const preparadas = [];
+    let puladas = 0;
+    for (const linhaBruta of linhas) {
+      if (!linhaBruta || typeof linhaBruta !== 'object') { puladas++; continue; }
+      const { dados, ...resto } = linhaBruta;
+      const junto = { ...(dados && typeof dados === 'object' ? dados : {}),
+        ...resto };
+      if (t.nome === 'settings' && junto.key &&
+          new RegExp(CHAVE_SECRETA_SETTINGS, 'i').test(String(junto.key))) {
+        puladas++; continue;
+      }
+      const saida = {};
+      const extras = {};
+      for (const [k, v] of Object.entries(junto)) {
+        if (COLUNA_CREDENCIAL.test(k)) continue; // senha nunca volta
+        if (cols.has(k)) saida[k] = v;
+        else extras[k] = v;
+      }
+      if (Object.keys(extras).length && cols.has('dados'))
+        saida.dados = { ...(saida.dados && typeof saida.dados === 'object'
+          ? saida.dados : {}), ...extras };
+      if (t.pk.length && t.pk.some((c) => saida[c] === undefined ||
+          saida[c] === null)) { puladas++; continue; }
+      preparadas.push(saida);
+    }
+    return { preparadas, puladas };
+  }
+
+  async function restaurarTabela(env, t, linhas) {
+    const { preparadas, puladas } = prepararLinhas(t, linhas);
+    if (!preparadas.length)
+      return { inserted: 0, updated: 0, skipped: puladas };
+    const cols = new Map(t.colunas.map((c) => [c.column_name, c]));
+    // Coluna de credencial obrigatória fora do arquivo: registro novo
+    // nasce com senha inutilizável (redefinir depois); o update abaixo
+    // nunca toca nela, então senha atual fica intacta.
+    const paraInserir = preparadas.map((l) => {
+      const copia = { ...l };
+      for (const c of t.colunas)
+        if (COLUNA_CREDENCIAL.test(c.column_name) &&
+            c.is_nullable === 'NO' && !c.column_default &&
+            copia[c.column_name] === undefined)
+          copia[c.column_name] = SENHA_RESTAURADA;
+      return copia;
+    });
+    let inserted = 0;
+    if (t.pk.length) {
+      const rows = await sql(env,
+        'insert into ' + t.nome + ' select * from ' +
+        'jsonb_populate_recordset(null::' + t.nome + ', $1::jsonb) ' +
+        'on conflict (' + t.pk.join(', ') + ') do nothing returning ' +
+        t.pk[0], [JSON.stringify(paraInserir)]);
+      inserted = rows.length;
+      const comuns = Object.keys(preparadas[0]).filter((c) =>
+        !t.pk.includes(c) && cols.has(c) &&
+        preparadas.every((l) => c in l));
+      let updated = 0;
+      if (comuns.length) {
+        const sets = comuns.map((c) => c + ' = r.' + c).join(', ');
+        const onde = t.pk.map((c) => t.nome + '.' + c + ' = r.' + c)
+          .join(' and ');
+        const rowsUp = await sql(env,
+          'update ' + t.nome + ' set ' + sets + ' from ' +
+          'jsonb_populate_recordset(null::' + t.nome + ', $1::jsonb) r ' +
+          'where ' + onde + ' returning ' + t.nome + '.' + t.pk[0],
+          [JSON.stringify(preparadas)]);
+        updated = rowsUp.length;
+      }
+      return { inserted, updated, skipped: puladas };
+    }
+    const rows = await sql(env,
+      'insert into ' + t.nome + ' select * from ' +
+      'jsonb_populate_recordset(null::' + t.nome + ', $1::jsonb) ' +
+      'returning *', [JSON.stringify(paraInserir)]);
+    return { inserted: rows.length, updated: 0, skipped: puladas };
+  }
+
+  async function importar(env, payload) {
+    const entrada = payload && payload.tables;
+    if (!entrada || typeof entrada !== 'object')
+      throw erro(400, 'Arquivo inválido: não parece um backup deste ' +
+        'sistema (falta o bloco "tables").');
+    const tabelas = await estrutura(env);
+    const presentes = new Set(Object.keys(entrada)
+      .filter((nome) => tabelas.has(nome) && Array.isArray(entrada[nome])));
+    const ignoradas = Object.keys(entrada).filter((nome) => !presentes.has(nome));
+    const results = {};
+    let pendentes = ordemRestauracao(tabelas, presentes)
+      .filter((nome) => entrada[nome].length);
+    // Duas passadas: FK que faltava na primeira entra na segunda.
+    for (let passada = 0; passada < 2 && pendentes.length; passada++) {
+      const falharam = [];
+      for (const nome of pendentes) {
+        try {
+          results[nome] = await restaurarTabela(env, tabelas.get(nome),
+            entrada[nome]);
+        } catch (e) {
+          results[nome] = { inserted: 0, updated: 0, error: e.message };
+          falharam.push(nome);
+        }
+      }
+      pendentes = falharam;
+    }
+    return { ok: true, results, ignoradas,
+      aviso: 'Restauração por id, sem apagar nada. Senhas não voltam: ' +
+        'usuário novo restaurado precisa redefinir a senha e as chaves ' +
+        'A–F se recadastram em Admin → Configurações.' };
+  }
+
+  async function tratar(req, env) {
+    const caminho = new URL(req.url).pathname.replace(/\/+$/, '') || '/';
+    if (caminho !== '/api/backup' && caminho !== '/api/backup/codigo' &&
+        caminho !== '/api/backup/status') return null;
+    try {
+      if (req.method === 'OPTIONS') return json(204, {});
+      if (caminho === '/api/backup/codigo') {
+        if (!codigoZip) return json(404,
+          { erro: 'Zip do código não configurado neste projeto.' });
+        return new Response(null,
+          { status: 302, headers: { Location: codigoZip } });
+      }
+      const autorizado = await autorizar(req, env);
+      if (!autorizado)
+        throw erro(401, 'Backup exige Admin: em desenvolvimento a tela ' +
+          'abre sozinha com acesso direto; em produção, entre com o ' +
+          'token do Admin (letra A) ou login de administrador.');
+      if (caminho === '/api/backup/status' && req.method === 'GET')
+        return json(200, await diagnosticar(env));
+      if (req.method !== 'POST')
+        return json(405, { erro: 'Use POST em /api/backup ' +
+          '{action: status|diagnose|export|import}' });
+      const corpo = await req.json().catch(() => ({}));
+      if (corpo.action === 'status' || corpo.action === 'diagnose')
+        return json(200, await diagnosticar(env));
+      if (corpo.action === 'export') return json(200, await exportar(env));
+      if (corpo.action === 'import')
+        return json(200, await importar(env, corpo.payload));
+      return json(400, { erro: 'Ação de backup inválida: use ' +
+        'status, diagnose, export ou import.' });
+    } catch (e) {
+      return json(e.status || 500, { erro: e.message || 'Erro interno' });
+    }
+  }
+
+  return { tratar, diagnosticar, exportar, importar };
+}
+
+
+return { criarBackup };
+})();
 const __nucleo = (() => {
 // Núcleo de API comum a todos os projetos — sem dependências.
 // Mesmo código no Node local e no Cloudflare Worker; banco Neon Postgres
@@ -777,6 +1153,10 @@ const __generica = (() => {
 //   POST /api/acesso-direto         -> passe sem senha, só em
 //                                       desenvolvimento (acesso.cjs)
 //   POST /api/modo {producao}       -> interruptor, só token Admin
+//   POST /api/backup                -> backup do BD (api/backup.cjs):
+//        status/diagnose/export/import; token Admin ou acesso
+//        direto em desenvolvimento; sem configurar/credenciais
+//   GET  /api/backup/codigo         -> zip do código (GitHub)
 //   GET|POST /api/objeto/:nome/:metodo
 //        -> chama o método do objeto; corpo JSON (ou query no GET) são
 //           os argumentos; método `publico:true` abre, o resto exige
@@ -798,6 +1178,7 @@ function dependenciasPadrao() {
     lojaSql: require('./configurar.cjs').lojaSql,
     sqlNeon: require('./neon.cjs').sqlNeon,
     criarAcesso: require('./acesso.cjs').criarAcesso,
+    criarBackup: require('./backup.cjs').criarBackup,
   }; } catch { return {}; } // Worker embutido: deps vêm de fora
 }
 
@@ -821,6 +1202,22 @@ function criarApiGenerica(config, deps) {
     ? d.criarAcesso({ loja, configurar }) : null;
   const nucleo = d.criarApi(Object.assign({}, config,
     { sqlImpl: sql, acesso }));
+  // Backup padrão Motos03 (api/backup.cjs): todas as tabelas de
+  // dados menos configurar/credenciais, restaurar por id sem
+  // apagar, aviso de 7 dias e zip do código. Acesso: token Admin
+  // de verdade ou passe de desenvolvimento (produção = só token).
+  const backup = d.criarBackup ? d.criarBackup({
+    servico: config.servico, versao: config.versao,
+    codigoZip: config.codigoZip, tabelasFora: config.backupTabelasFora,
+    sql: (env, query, params) => sql(env, query, params || []),
+    autorizar: async (req, env) => {
+      const estado = await configurar.estadoAcesso(req, env)
+        .catch(() => ({ tokenValido: false }));
+      if (estado.tokenValido) return true;
+      return acesso ? acesso.ehDesenvolvimento(req, env).catch(() => false)
+        : false;
+    },
+  }) : null;
 
   // Registro de objetos: nome -> { metodo -> função | {publico, executar} }
   const NOMES = /^[A-Za-z][A-Za-z0-9_]*$/;
@@ -911,6 +1308,10 @@ function criarApiGenerica(config, deps) {
       }
       const rCfg = await configurar.tratar(req, env);
       if (rCfg) return rCfg;
+      if (backup) {
+        const rBackup = await backup.tratar(req, env);
+        if (rBackup) return rBackup;
+      }
       if (caminho === '/api/objetos' && req.method === 'GET')
         return json(200, { servico: config.servico || 'api',
           versao: config.versao || '0.1.0', objetos: registro() });
@@ -930,7 +1331,7 @@ function criarApiGenerica(config, deps) {
     }
   }
 
-  return { tratar, registro, configurar, nucleo, acesso };
+  return { tratar, registro, configurar, nucleo, acesso, backup };
 }
 
 // Site + API no mesmo endereço (padrão nomeNN, sem Worker -api separado):
@@ -971,8 +1372,8 @@ function criarManipuladorSite(config, deps) {
 
 return { criarApiGenerica, criarManipuladorSite };
 })();
-const __config = {"servico":"logzz02","versao":"0.3.0","urlSite":"https://logzz02.linkportal.workers.dev/","tabelas":["produtos","links_afiliado","vendas","comissoes","configuracao_empresa","settings"],"publicas":["produtos"],"rotas":{"/":"index","/index.html":"index","/vendas":"vendas","/vendas/":"vendas","/vendas/index.html":"vendas","/admin":"admin","/admin-configuracoes.html":"admin"},"paginaReservaBase":"https://linkportal.github.io/logzz01"};
-__config.paginas = {"index":"<!DOCTYPE html>\n<html lang=\"pt-BR\">\n<head>\n    <meta charset=\"UTF-8\">\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n    <title>Logzz — Sistema de Afiliados, Produtores e Fornecedores</title>\n    <style>\n        * { margin: 0; padding: 0; box-sizing: border-box; }\n        body {\n            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;\n            line-height: 1.6;\n            color: #333;\n            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);\n            min-height: 100vh;\n        }\n        .container {\n            max-width: 1200px;\n            margin: 0 auto;\n            padding: 0 20px;\n        }\n        header {\n            background: rgba(255,255,255,0.95);\n            padding: 1rem 0;\n            position: sticky;\n            top: 0;\n            z-index: 100;\n            box-shadow: 0 2px 10px rgba(0,0,0,0.1);\n        }\n        .nav {\n            display: flex;\n            justify-content: space-between;\n            align-items: center;\n            max-width: 1200px;\n            margin: 0 auto;\n            padding: 0 20px;\n        }\n        .logo {\n            font-size: 1.5rem;\n            font-weight: 800;\n            color: #667eea;\n            text-decoration: none;\n        }\n        .logo span { color: #764ba2; }\n        .nav-links {\n            display: flex;\n            gap: 2rem;\n            list-style: none;\n        }\n        .nav-links a {\n            text-decoration: none;\n            color: #555;\n            font-weight: 500;\n            transition: color 0.3s;\n        }\n        .nav-links a:hover { color: #667eea; }\n        .btn-primary {\n            background: #667eea;\n            color: white;\n            padding: 0.6rem 1.2rem;\n            border-radius: 6px;\n            text-decoration: none;\n            font-weight: 600;\n            transition: background 0.3s;\n        }\n        .btn-primary:hover { background: #5568d3; }\n\n        .hero {\n            text-align: center;\n            padding: 100px 20px;\n            color: white;\n        }\n        .hero h1 {\n            font-size: 3rem;\n            margin-bottom: 1rem;\n            line-height: 1.2;\n        }\n        .hero h1 span { color: #ffd700; }\n        .hero p {\n            font-size: 1.25rem;\n            margin-bottom: 2rem;\n            opacity: 0.95;\n            max-width: 700px;\n            margin-left: auto;\n            margin-right: auto;\n        }\n        .hero-actions {\n            display: flex;\n            gap: 1rem;\n            justify-content: center;\n            flex-wrap: wrap;\n        }\n        .btn-outline {\n            background: transparent;\n            color: white;\n            border: 2px solid white;\n            padding: 0.6rem 1.2rem;\n            border-radius: 6px;\n            text-decoration: none;\n            font-weight: 600;\n            transition: all 0.3s;\n        }\n        .btn-outline:hover {\n            background: white;\n            color: #667eea;\n        }\n\n        .features {\n            background: white;\n            padding: 80px 20px;\n        }\n        .section-title {\n            text-align: center;\n            font-size: 2rem;\n            margin-bottom: 3rem;\n            color: #333;\n        }\n        .section-title span { color: #667eea; }\n        .features-grid {\n            display: grid;\n            grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));\n            gap: 2rem;\n            max-width: 1000px;\n            margin: 0 auto;\n        }\n        .feature-card {\n            background: #f8f9fa;\n            padding: 2rem;\n            border-radius: 12px;\n            text-align: center;\n            border: 1px solid #e9ecef;\n            transition: transform 0.3s;\n        }\n        .feature-card:hover { transform: translateY(-5px); }\n        .feature-icon { font-size: 2.5rem; margin-bottom: 1rem; display: block; }\n        .feature-card h3 { margin-bottom: 0.8rem; color: #667eea; }\n        .feature-card p { color: #666; font-size: 0.95rem; }\n\n        .cta {\n            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);\n            padding: 80px 20px;\n            text-align: center;\n            color: white;\n        }\n        .cta h2 { font-size: 2.5rem; margin-bottom: 1rem; }\n        .cta p { font-size: 1.1rem; margin-bottom: 2rem; opacity: 0.95; }\n\n        footer {\n            background: rgba(255,255,255,0.9);\n            padding: 2rem 20px;\n            text-align: center;\n            color: #666;\n            font-size: 0.9rem;\n        }\n\n        @media (max-width: 768px) {\n            .hero h1 { font-size: 2rem; }\n            .nav-links { display: none; }\n            .hero-actions { flex-direction: column; align-items: center; }\n        }\n    </style>\n</head>\n<body>\n\n    <header>\n        <div class=\"nav\">\n            <a href=\"#\" class=\"logo\">Logzz<span>02</span></a>\n            <ul class=\"nav-links\">\n                <li><a href=\"#produtores\">Produtores</a></li>\n                <li><a href=\"#fornecedores\">Fornecedores</a></li>\n                <li><a href=\"#afiliados\">Afiliados</a></li>\n                <li><a href=\"login.html\">Entrar</a></li>\n                <li><a href=\"cadastro.html\">Cadastre-se</a></li>\n                <li><a href=\"admin-configuracoes.html\">Admin</a></li>\n            </ul>\n        </div>\n    </header>\n\n    <section class=\"hero\">\n        <h1>Venda mais com <span>Logzz</span></h1>\n        <p>Plataforma completa de afiliados para produtores, fornecedores e afiliados. Banco de dados na <strong>Neon</strong> e código no <strong>GitHub</strong>.</p>\n        <div class=\"hero-actions\">\n            <a href=\"#cadastro\" class=\"btn-primary\">Começar agora</a>\n            <a href=\"#recursos\" class=\"btn-outline\">Ver recursos</a>\n        </div>\n    </section>\n\n    <section id=\"recursos\" class=\"features\">\n        <h2 class=\"section-title\">Recursos para <span>todos</span></h2>\n        <div class=\"features-grid\">\n            <div class=\"feature-card\">\n                <span class=\"feature-icon\">🏭</span>\n                <h3>Produtores</h3>\n                <p>Cadastre seus produtos, gerencie estoque e acompanhe vendas em tempo real.</p>\n            </div>\n            <div class=\"feature-card\">\n                <span class=\"feature-icon\">🏢</span>\n                <h3>Fornecedores</h3>\n                <p>Disponibilize produtos para revenda e conecte-se com produtores e afiliados.</p>\n            </div>\n            <div class=\"feature-card\">\n                <span class=\"feature-icon\">🤝</span>\n                <h3>Afiliados</h3>\n                <p>Divulgue produtos e ganhe comissões por cada venda gerada pelo seu link.</p>\n            </div>\n            <div class=\"feature-card\">\n                <span class=\"feature-icon\">💳</span>\n                <h3>Pagamentos</h3>\n                <p>Integração com gateways de pagamento para receber comissões automaticamente.</p>\n            </div>\n            <div class=\"feature-card\">\n                <span class=\"feature-icon\">📊</span>\n                <h3>Relatórios</h3>\n                <p>Dashboards com vendas, cliques, conversões e comissões por período.</p>\n            </div>\n            <div class=\"feature-card\">\n                <span class=\"feature-icon\">🔐</span>\n                <h3>API Logzz</h3>\n                <p>Integre seus dados com a API oficial do Logzz para sincronizar produtos e vendas.</p>\n            </div>\n        </div>\n    </section>\n\n    <section class=\"cta\">\n        <h2>Pronto para começar?</h2>\n        <p>Crie sua conta grátis e comece a vender hoje mesmo.</p>\n        <a href=\"cadastro.html\" class=\"btn-primary\" style=\"background: #ffd700; color: #333;\">Criar conta grátis</a>\n    </section>\n\n    <footer>\n        <p>&copy; 2026 Logzz02 — Sistema de Afiliados, Produtores e Fornecedores. Site e API no Cloudflare (logzz02).</p>\n    </footer>\n\n</body>\n</html>","vendas":"<!DOCTYPE html>\n<html lang=\"pt-BR\">\n<head>\n<meta charset=\"UTF-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n<title>Casa Prática — Aspirador de Pó Portátil e Progressiva Vegetal Creme | Pague na entrega</title>\n<meta name=\"description\" content=\"Aspirador de Pó Portátil por R$ 139,99 e Progressiva Vegetal Creme por R$ 150,00, com frete grátis e pagamento na entrega pelo checkout Logzz.\">\n<style>\n*{margin:0;padding:0;box-sizing:border-box}\n:root{--verde:#137547;--verde-escuro:#0d5c37;--escuro:#1d3557;--cinza:#5b6572;--fundo:#f6f8f7;--borda:#e2e8e4}\nbody{font-family:system-ui,-apple-system,\"Segoe UI\",Roboto,Arial,sans-serif;line-height:1.6;color:#222;background:var(--fundo)}\n.topo{background:var(--verde);color:#fff;text-align:center;padding:10px 16px;font-weight:700}\nheader{background:#fff;border-bottom:1px solid var(--borda)}\n.header-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;justify-content:space-between;align-items:center;gap:16px}\n.logo{font-weight:800;font-size:1.4rem;color:var(--escuro)}.logo span{color:var(--verde)}\nnav a{margin-left:20px;color:var(--cinza);font-weight:600;text-decoration:none}\n.hero{background:#fff;text-align:center;padding:48px 20px 32px}\n.selo{display:inline-block;background:#fff3cd;color:#856404;border:1px solid #ffeaa7;border-radius:20px;padding:6px 14px;font-weight:700;font-size:.9rem;margin-bottom:16px}\nh1{font-size:clamp(1.9rem,5vw,2.8rem);color:var(--escuro);line-height:1.15;margin-bottom:14px}h1 b{color:var(--verde)}\n.sub{color:var(--cinza);font-size:clamp(1rem,2.5vw,1.2rem);max-width:720px;margin:0 auto}\n.confianca{display:flex;gap:12px;justify-content:center;flex-wrap:wrap;margin-top:26px}\n.confianca span{background:#eef7f1;color:var(--verde-escuro);border:1px solid #cfe8d8;border-radius:20px;padding:8px 16px;font-weight:700;font-size:.9rem}\nsection{padding:44px 20px}.container{max-width:1100px;margin:0 auto}\n.produtos{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:24px}\n.produto{background:#fff;border:1px solid var(--borda);border-radius:16px;padding:28px 24px;box-shadow:0 4px 20px rgba(0,0,0,.06);display:flex;flex-direction:column}\n.tag{align-self:flex-start;background:#eef7f1;color:var(--verde-escuro);font-weight:700;font-size:.85rem;border-radius:20px;padding:4px 12px;margin-bottom:14px}\n.produto h2{color:var(--escuro);font-size:1.6rem;line-height:1.25;margin-bottom:10px}\n.produto p{color:var(--cinza);margin-bottom:14px}\n.produto ul{list-style:none;margin-bottom:18px}.produto li{padding:6px 0 6px 28px;position:relative}\n.produto li::before{content:\"✓\";position:absolute;left:0;color:var(--verde);font-weight:800}\n.preco{font-size:2.2rem;font-weight:800;color:var(--verde);line-height:1.1}\n.preco-nota{color:var(--cinza);font-size:.95rem;margin:4px 0 18px}\n.cta{display:block;text-align:center;background:var(--verde);color:#fff;text-decoration:none;font-weight:800;font-size:1.1rem;padding:16px 20px;border-radius:12px;margin-top:auto}\n.cta:hover{background:var(--verde-escuro)}\n.cta-nota{text-align:center;color:var(--cinza);font-size:.85rem;margin-top:10px}\n.como{background:#fff;border-top:1px solid var(--borda);border-bottom:1px solid var(--borda)}\n.como h2,.duvidas h2{text-align:center;color:var(--escuro);font-size:clamp(1.6rem,4vw,2.1rem);margin-bottom:28px}\n.passos{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}\n.passo{text-align:center;padding:22px;border:1px solid var(--borda);border-radius:12px;background:var(--fundo)}\n.num{display:inline-block;width:36px;height:36px;line-height:36px;border-radius:50%;background:var(--verde);color:#fff;font-weight:800;margin-bottom:12px}\n.passo h3{color:var(--escuro);margin-bottom:8px}.passo p{color:var(--cinza);font-size:.95rem}\n.duvidas details{background:#fff;border:1px solid var(--borda);border-radius:12px;padding:16px 20px;margin-bottom:12px}\n.duvidas summary{font-weight:700;color:var(--escuro);cursor:pointer}\n.duvidas details p{color:var(--cinza);margin-top:10px}\nfooter{text-align:center;color:var(--cinza);font-size:.9rem;padding:28px 20px 40px}\n@media(max-width:640px){nav{display:none}.header-inner{justify-content:center}}\n</style>\n</head>\n<body>\n<div class=\"topo\">Frete grátis &middot; Você só paga quando o produto chegar</div>\n<header><div class=\"header-inner\"><div class=\"logo\">Casa <span>Prática</span></div>\n<nav><a href=\"#produtos\">Produtos</a><a href=\"#como-funciona\">Como funciona</a><a href=\"#duvidas\">Dúvidas</a></nav></div></header>\n<div class=\"hero\">\n<span class=\"selo\">Pagamento na entrega</span>\n<h1>Peça agora e <b>pague só na entrega</b></h1>\n<p class=\"sub\">Dois produtos com frete grátis e checkout da Logzz. Você faz o pedido online e paga quando receber, sem pagar nada adiantado aqui nesta página.</p>\n<div class=\"confianca\"><span>✓ Frete grátis</span><span>✓ Pague na entrega</span><span>✓ Checkout Logzz</span></div>\n</div>\n<section id=\"produtos\"><div class=\"container\"><div class=\"produtos\">\n<article class=\"produto\" id=\"aspirador\">\n<span class=\"tag\">Para a casa</span>\n<h2>Aspirador de Pó Portátil</h2>\n<p>Um aspirador portátil para a limpeza do dia a dia. Veja a descrição completa do produto no checkout da Logzz antes de confirmar.</p>\n<ul><li>Formato portátil, fácil de guardar</li><li>Frete grátis</li><li>Pagamento na entrega</li></ul>\n<div class=\"preco\">R$ 139,99</div>\n<p class=\"preco-nota\">1 unidade &middot; frete grátis &middot; pague na entrega</p>\n<a class=\"cta\" href=\"https://entrega.logzz.com.br/pay/memgnygdg/oxnro-1-unidade\" rel=\"noopener\">Pedir o Aspirador — pagar na entrega</a>\n<p class=\"cta-nota\">Você será levado ao checkout da Logzz para confirmar o pedido.</p>\n</article>\n<article class=\"produto\" id=\"progressiva\">\n<span class=\"tag\">Para o cabelo</span>\n<h2>Progressiva Vegetal Creme</h2>\n<p>Creme de progressiva vegetal para cuidar dos fios em casa, seguindo as orientações do fabricante no checkout e na embalagem.</p>\n<ul><li>Progressiva em creme, de origem vegetal</li><li>Frete grátis</li><li>Pagamento na entrega</li></ul>\n<div class=\"preco\">R$ 150,00</div>\n<p class=\"preco-nota\">Frete grátis &middot; pague na entrega</p>\n<a class=\"cta\" href=\"https://entrega.logzz.com.br/pay/memknl6wl/nova-oferta--01-prog-sem-entrega-garantida-1907\" rel=\"noopener\">Pedir a Progressiva — pagar na entrega</a>\n<p class=\"cta-nota\">Você será levado ao checkout da Logzz para confirmar o pedido.</p>\n</article>\n</div></div></section>\n<section class=\"como\" id=\"como-funciona\"><div class=\"container\">\n<h2>Como funciona</h2>\n<div class=\"passos\">\n<div class=\"passo\"><span class=\"num\">1</span><h3>Escolha o produto</h3><p>Clique no botão do produto que você quer. O pedido é feito no checkout da Logzz.</p></div>\n<div class=\"passo\"><span class=\"num\">2</span><h3>Confirme o pedido</h3><p>Preencha seus dados de entrega no checkout e confira o valor total antes de confirmar.</p></div>\n<div class=\"passo\"><span class=\"num\">3</span><h3>Pague na entrega</h3><p>O produto é entregue no endereço informado e o pagamento é feito na entrega, nas condições mostradas no checkout.</p></div>\n</div></div></section>\n<section class=\"duvidas\" id=\"duvidas\"><div class=\"container\">\n<h2>Dúvidas frequentes</h2>\n<details><summary>Preciso pagar alguma coisa agora?</summary><p>Não nesta página. O pedido é confirmado no checkout da Logzz e o pagamento é feito na entrega, nas condições apresentadas lá.</p></details>\n<details><summary>O frete é grátis mesmo?</summary><p>Sim, os dois produtos desta página estão com frete grátis. Confira sempre o valor total no checkout antes de confirmar o pedido.</p></details>\n<details><summary>Qual é o preço de cada produto?</summary><p>Aspirador de Pó Portátil: R$ 139,99 (1 unidade). Progressiva Vegetal Creme: R$ 150,00. Os dois com frete grátis e pagamento na entrega.</p></details>\n<details><summary>Onde vejo os detalhes completos do produto?</summary><p>No checkout da Logzz de cada produto, ao clicar no botão de pedido. Lá estão a descrição completa e as condições de entrega e de pagamento.</p></details>\n</div></section>\n<footer>\n<p>Casa Prática &middot; Pedidos e pagamento processados pela Logzz no checkout de cada produto.</p>\n<p>Confira preço, condições de entrega e de pagamento no checkout antes de confirmar.</p>\n</footer>\n</body>\n</html>\n","admin":"<!doctype html>\n<html lang=\"pt-BR\"><head><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Admin — Configurações — Logzz02</title>\n<style>\nbody{font-family:system-ui,sans-serif;max-width:760px;margin:24px auto;padding:0 16px;color:#111}\n.cartao{border:1px solid #ccc;border-radius:10px;padding:16px;margin:14px 0}\n.estado{font-weight:600}.ok{color:#137333}.falta{color:#b3261e}\ninput{width:100%;padding:10px;margin:8px 0;box-sizing:border-box}\nbutton{padding:10px 18px;cursor:pointer}\n#msg{white-space:pre-wrap;border:1px solid #999;border-radius:8px;padding:12px;display:none;user-select:text}\na{color:#0b57d0}\n</style></head><body>\n<h1>Admin — Configurações — Logzz02</h1>\n<p>Cole cada chave na sua caixa e clique no Salvar dela, uma por vez.\nO valor fica guardado na tabela <b>Configurar</b> do banco deste projeto e\n<b>nunca aparece de volta na tela</b> — aqui só mostra “configurada” ou “não configurada”.</p>\n<p>O estado abaixo já vem do banco: chave <b>“Configurada ✓”</b> não\nprecisa ser colada de novo — cole só se for trocar o valor.</p>\n<p><label>Token do Admin (só para salvar ou aplicar; ver o estado não precisa):\n<input id=\"token\" type=\"password\" autocomplete=\"off\"></label>\n<button onclick=\"carregar()\">Abrir</button></p>\n<div id=\"msg\"></div><div id=\"lista\"></div>\n\n<div class=\"cartao\" id=\"cartao-modo\"><h3>Desenvolvimento / Produção</h3>\n<p id=\"modo-texto\">Conferindo o modo…</p>\n<p><button id=\"acesso-direto\" hidden>Acesso direto (desenvolvimento) — entrar sem senha</button></p>\n<p><label><input type=\"checkbox\" id=\"interruptor-producao\" style=\"width:auto\">\n<b>Desenvolvimento acabou / produção</b> — ligue quando for vender:\no acesso direto some e a senha/token passa a ser exigida.</label></p>\n<p><small>O interruptor só muda com o Token do Admin (letra A) colado\nacima. Salvar chave e aplicar também continuam pedindo o token,\nmesmo em desenvolvimento.</small></p></div>\n<div class=\"cartao\"><h3>Aplicar nas plataformas</h3>\n<p>Com as chaves A, B, D e E salvas, este botão grava os segredos no\nCloudflare automaticamente — você não precisa cadastrar nada lá na mão.</p>\n<button onclick=\"aplicar()\">Aplicar nas plataformas</button></div>\n<script>\nconst apiBase = new URLSearchParams(location.search).get('api')\n  || localStorage.getItem('api_configurar') || window.API_URL || '';\nif (apiBase) localStorage.setItem('api_configurar', apiBase);\nconst api = apiBase + '/api/configurar';\nconst cab = () => ({ 'Content-Type': 'application/json',\n  'X-Admin-Token': document.getElementById('token').value });\nfunction mostrar(texto, sucesso) {\n  const m = document.getElementById('msg');\n  m.style.display = 'block'; m.textContent = texto;\n  if (sucesso) setTimeout(() => { m.style.display = 'none'; }, 6000);\n  // erro fica fixo e selecionável, para copiar e colar de volta\n}\nasync function carregar() {\n  const r = await fetch(api, { headers: cab() });\n  const d = await r.json().catch(() => ({}));\n  if (!r.ok) return mostrar('Erro: ' + (d.erro || r.status), false);\n  if (d.exigeTokenParaSalvar) mostrar('Estado carregado do banco. ' +\n    'Para salvar ou aplicar, cole o Token do Admin (letra A) acima.', false);\n  document.getElementById('lista').innerHTML = d.chaves.map((c) => `\n    <div class=\"cartao\">\n      <h3>${c.letra}) ${c.nome}</h3>\n      <p>${c.rotulo}</p>\n      <p class=\"estado ${c.configurada ? 'ok' : 'falta'}\">${c.configurada ? 'Configurada ✓' : 'Não configurada'}</p>\n      <p><b>Onde pegar:</b> ${c.ondePegar} ${c.link ? `<a href=\"${c.link}\" target=\"_blank\" rel=\"noopener\">abrir</a>` : ''}</p>\n      <input id=\"campo-${c.nome}\" type=\"${c.segredo ? 'password' : 'text'}\" autocomplete=\"off\"\n             placeholder=\"${c.configurada ? 'Já configurada — cole só se for trocar' : 'Cole aqui o valor de ' + c.nome}\">\n      <button onclick=\"salvar('${c.nome}')\">Salvar ${c.letra})</button>\n    </div>`).join('');\n}\nasync function salvar(nome) {\n  const campo = document.getElementById('campo-' + nome);\n  const r = await fetch(api, { method: 'POST', headers: cab(),\n    body: JSON.stringify({ nome, valor: campo.value }) });\n  const d = await r.json().catch(() => ({}));\n  if (!r.ok) return mostrar('Erro: ' + (d.erro || r.status), false);\n  campo.value = ''; mostrar(d.mensagem, true); carregar();\n}\nasync function aplicar() {\n  const r = await fetch(api + '/aplicar', { method: 'POST', headers: cab(), body: '{}' });\n  const d = await r.json().catch(() => ({}));\n  mostrar(r.ok ? d.mensagem : 'Erro: ' + (d.erro || r.status), r.ok);\n}\ncarregar();\n</script>\n<script>\n// Modo desenvolvimento/produção (padrão 27/12/2026): acesso direto\n// sem senha em desenvolvimento; interruptor só com token Admin.\nconst baseModo = (new URLSearchParams(location.search).get('api')\n  || localStorage.getItem('api_configurar') || window.API_URL || '');\nasync function carregarModo() {\n  try {\n    const r = await fetch(baseModo + '/api/modo');\n    const d = await r.json();\n    document.getElementById('interruptor-producao').checked = !!d.producao;\n    document.getElementById('acesso-direto').hidden = !d.acessoDireto;\n    document.getElementById('modo-texto').textContent = d.producao\n      ? 'Modo PRODUÇÃO: acesso direto desligado, senha/token exigidos.'\n      : 'Modo DESENVOLVIMENTO: acesso direto sem senha liberado' +\n        (sessionStorage.getItem('acesso_desenvolvimento') ? ' (ativo nesta aba).' : '.');\n  } catch (e) { /* API antiga sem /api/modo: cartão fica neutro */ }\n}\ndocument.getElementById('acesso-direto').onclick = async () => {\n  const r = await fetch(baseModo + '/api/acesso-direto',\n    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });\n  const d = await r.json().catch(() => ({}));\n  if (!r.ok) return mostrar('Erro: ' + (d.erro || r.status), false);\n  sessionStorage.setItem('acesso_desenvolvimento', d.acesso);\n  mostrar(d.mensagem, true); carregarModo();\n};\ndocument.getElementById('interruptor-producao').onchange = async (ev) => {\n  const producao = ev.target.checked;\n  if (!confirm(producao\n    ? 'Ligar PRODUÇÃO? O acesso direto some na hora e a senha/token passa a ser exigida.'\n    : 'Voltar para DESENVOLVIMENTO? O botão de acesso direto sem senha volta.')) {\n    ev.target.checked = !producao; return;\n  }\n  const r = await fetch(baseModo + '/api/modo', { method: 'POST',\n    headers: cab(), body: JSON.stringify({ producao }) });\n  const d = await r.json().catch(() => ({}));\n  if (!r.ok) { ev.target.checked = !producao;\n    return mostrar('Erro: ' + (d.erro || r.status), false); }\n  if (producao) sessionStorage.removeItem('acesso_desenvolvimento');\n  mostrar(d.mensagem, true); carregarModo();\n};\ncarregarModo();\n</script>\n<script>\n// Olhinho mostrar/ocultar senha — padrão Renato (27/12/2026):\n// todo campo de senha (login, token Admin, chave A–F, credencial)\n// ganha um botão de olho ao lado para conferir o que foi digitado/\n// colado. Mostra só o que a pessoa acabou de digitar na caixa —\n// valor já salvo nunca volta do servidor, então nunca aparece aqui.\n//\n// Uso: incluir este script na página (ou embutir o código) e pronto:\n// ele liga sozinho, inclusive em campos criados depois (telas que\n// desenham formulários por JavaScript), via MutationObserver.\n// Manual: window.Olhinho.ligar(raizOpcional).\n(function () {\n  'use strict';\n  var OLHO = '<svg viewBox=\"0 0 24 24\" width=\"18\" height=\"18\" fill=\"none\" ' +\n    'stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" ' +\n    'stroke-linejoin=\"round\" aria-hidden=\"true\">' +\n    '<path d=\"M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z\"/>' +\n    '<circle cx=\"12\" cy=\"12\" r=\"3\"/></svg>';\n  var OLHO_FECHADO = '<svg viewBox=\"0 0 24 24\" width=\"18\" height=\"18\" ' +\n    'fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" ' +\n    'stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\">' +\n    '<path d=\"M17.94 17.94A10.6 10.6 0 0 1 12 19c-7 0-11-7-11-7a17.6 ' +\n    '17.6 0 0 1 4.06-4.94M9.9 4.24A9.5 9.5 0 0 1 12 5c7 0 11 7 11 7a17.7 ' +\n    '17.7 0 0 1-2.16 3.19M14.12 14.12A3 3 0 1 1 9.88 9.88\"/>' +\n    '<line x1=\"1\" y1=\"1\" x2=\"23\" y2=\"23\"/></svg>';\n\n  function estilo() {\n    if (document.getElementById('olhinho-estilo')) return;\n    var s = document.createElement('style');\n    s.id = 'olhinho-estilo';\n    s.textContent =\n      '.campo-senha{position:relative;display:block;flex:1}' +\n      '.campo-senha>input{width:100%;box-sizing:border-box;padding-right:42px}' +\n      '.olhinho{position:absolute;right:4px;top:50%;transform:translateY(-50%);' +\n      'background:none;border:0;cursor:pointer;padding:6px;line-height:0;' +\n      'color:inherit;opacity:.75;border-radius:6px}' +\n      '.olhinho:hover{opacity:1}';\n    document.head.appendChild(s);\n  }\n\n  function ligarUm(campo) {\n    if (!campo || campo.dataset.olhinho) return;\n    campo.dataset.olhinho = '1';\n    estilo();\n    var caixa = document.createElement('span');\n    caixa.className = 'campo-senha';\n    campo.parentNode.insertBefore(caixa, campo);\n    caixa.appendChild(campo);\n    var botao = document.createElement('button');\n    botao.type = 'button';\n    botao.className = 'olhinho';\n    botao.innerHTML = OLHO;\n    botao.title = 'Mostrar senha';\n    botao.setAttribute('aria-label', 'Mostrar senha');\n    botao.onclick = function () {\n      var mostrar = campo.type === 'password';\n      campo.type = mostrar ? 'text' : 'password';\n      botao.innerHTML = mostrar ? OLHO_FECHADO : OLHO;\n      botao.title = mostrar ? 'Ocultar senha' : 'Mostrar senha';\n      botao.setAttribute('aria-label', botao.title);\n      campo.focus();\n    };\n    caixa.appendChild(botao);\n  }\n\n  function ligar(raiz) {\n    (raiz || document).querySelectorAll('input[type=\"password\"]')\n      .forEach(ligarUm);\n  }\n\n  function iniciar() {\n    ligar(document);\n    new MutationObserver(function () { ligar(document); })\n      .observe(document.body, { childList: true, subtree: true });\n  }\n  if (document.readyState === 'loading')\n    document.addEventListener('DOMContentLoaded', iniciar);\n  else iniciar();\n\n  window.Olhinho = { ligar: ligar };\n})();\n\n</script>\n</body></html>\n"};
+const __config = {"servico":"logzz02","versao":"0.4.0","urlSite":"https://logzz02.linkportal.workers.dev/","codigoZip":"https://github.com/linkportal/logzz02/archive/refs/heads/main.zip","tabelas":["produtos","links_afiliado","vendas","comissoes","configuracao_empresa","settings"],"publicas":["produtos"],"rotas":{"/":"index","/index.html":"index","/vendas":"vendas","/vendas/":"vendas","/vendas/index.html":"vendas","/admin":"admin","/admin-configuracoes.html":"admin"},"paginaReservaBase":"https://linkportal.github.io/logzz01"};
+__config.paginas = {"index":"<!DOCTYPE html>\n<html lang=\"pt-BR\">\n<head>\n    <meta charset=\"UTF-8\">\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n    <title>Logzz — Sistema de Afiliados, Produtores e Fornecedores</title>\n    <style>\n        * { margin: 0; padding: 0; box-sizing: border-box; }\n        body {\n            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;\n            line-height: 1.6;\n            color: #333;\n            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);\n            min-height: 100vh;\n        }\n        .container {\n            max-width: 1200px;\n            margin: 0 auto;\n            padding: 0 20px;\n        }\n        header {\n            background: rgba(255,255,255,0.95);\n            padding: 1rem 0;\n            position: sticky;\n            top: 0;\n            z-index: 100;\n            box-shadow: 0 2px 10px rgba(0,0,0,0.1);\n        }\n        .nav {\n            display: flex;\n            justify-content: space-between;\n            align-items: center;\n            max-width: 1200px;\n            margin: 0 auto;\n            padding: 0 20px;\n        }\n        .logo {\n            font-size: 1.5rem;\n            font-weight: 800;\n            color: #667eea;\n            text-decoration: none;\n        }\n        .logo span { color: #764ba2; }\n        .nav-links {\n            display: flex;\n            gap: 2rem;\n            list-style: none;\n        }\n        .nav-links a {\n            text-decoration: none;\n            color: #555;\n            font-weight: 500;\n            transition: color 0.3s;\n        }\n        .nav-links a:hover { color: #667eea; }\n        .btn-primary {\n            background: #667eea;\n            color: white;\n            padding: 0.6rem 1.2rem;\n            border-radius: 6px;\n            text-decoration: none;\n            font-weight: 600;\n            transition: background 0.3s;\n        }\n        .btn-primary:hover { background: #5568d3; }\n\n        .hero {\n            text-align: center;\n            padding: 100px 20px;\n            color: white;\n        }\n        .hero h1 {\n            font-size: 3rem;\n            margin-bottom: 1rem;\n            line-height: 1.2;\n        }\n        .hero h1 span { color: #ffd700; }\n        .hero p {\n            font-size: 1.25rem;\n            margin-bottom: 2rem;\n            opacity: 0.95;\n            max-width: 700px;\n            margin-left: auto;\n            margin-right: auto;\n        }\n        .hero-actions {\n            display: flex;\n            gap: 1rem;\n            justify-content: center;\n            flex-wrap: wrap;\n        }\n        .btn-outline {\n            background: transparent;\n            color: white;\n            border: 2px solid white;\n            padding: 0.6rem 1.2rem;\n            border-radius: 6px;\n            text-decoration: none;\n            font-weight: 600;\n            transition: all 0.3s;\n        }\n        .btn-outline:hover {\n            background: white;\n            color: #667eea;\n        }\n\n        .features {\n            background: white;\n            padding: 80px 20px;\n        }\n        .section-title {\n            text-align: center;\n            font-size: 2rem;\n            margin-bottom: 3rem;\n            color: #333;\n        }\n        .section-title span { color: #667eea; }\n        .features-grid {\n            display: grid;\n            grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));\n            gap: 2rem;\n            max-width: 1000px;\n            margin: 0 auto;\n        }\n        .feature-card {\n            background: #f8f9fa;\n            padding: 2rem;\n            border-radius: 12px;\n            text-align: center;\n            border: 1px solid #e9ecef;\n            transition: transform 0.3s;\n        }\n        .feature-card:hover { transform: translateY(-5px); }\n        .feature-icon { font-size: 2.5rem; margin-bottom: 1rem; display: block; }\n        .feature-card h3 { margin-bottom: 0.8rem; color: #667eea; }\n        .feature-card p { color: #666; font-size: 0.95rem; }\n\n        .cta {\n            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);\n            padding: 80px 20px;\n            text-align: center;\n            color: white;\n        }\n        .cta h2 { font-size: 2.5rem; margin-bottom: 1rem; }\n        .cta p { font-size: 1.1rem; margin-bottom: 2rem; opacity: 0.95; }\n\n        footer {\n            background: rgba(255,255,255,0.9);\n            padding: 2rem 20px;\n            text-align: center;\n            color: #666;\n            font-size: 0.9rem;\n        }\n\n        @media (max-width: 768px) {\n            .hero h1 { font-size: 2rem; }\n            .nav-links { display: none; }\n            .hero-actions { flex-direction: column; align-items: center; }\n        }\n    </style>\n</head>\n<body>\n\n    <header>\n        <div class=\"nav\">\n            <a href=\"#\" class=\"logo\">Logzz<span>02</span></a>\n            <ul class=\"nav-links\">\n                <li><a href=\"#produtores\">Produtores</a></li>\n                <li><a href=\"#fornecedores\">Fornecedores</a></li>\n                <li><a href=\"#afiliados\">Afiliados</a></li>\n                <li><a href=\"login.html\">Entrar</a></li>\n                <li><a href=\"cadastro.html\">Cadastre-se</a></li>\n                <li><a href=\"admin-configuracoes.html\">Admin</a></li>\n            </ul>\n        </div>\n    </header>\n\n    <section class=\"hero\">\n        <h1>Venda mais com <span>Logzz</span></h1>\n        <p>Plataforma completa de afiliados para produtores, fornecedores e afiliados. Banco de dados na <strong>Neon</strong> e código no <strong>GitHub</strong>.</p>\n        <div class=\"hero-actions\">\n            <a href=\"#cadastro\" class=\"btn-primary\">Começar agora</a>\n            <a href=\"#recursos\" class=\"btn-outline\">Ver recursos</a>\n        </div>\n    </section>\n\n    <section id=\"recursos\" class=\"features\">\n        <h2 class=\"section-title\">Recursos para <span>todos</span></h2>\n        <div class=\"features-grid\">\n            <div class=\"feature-card\">\n                <span class=\"feature-icon\">🏭</span>\n                <h3>Produtores</h3>\n                <p>Cadastre seus produtos, gerencie estoque e acompanhe vendas em tempo real.</p>\n            </div>\n            <div class=\"feature-card\">\n                <span class=\"feature-icon\">🏢</span>\n                <h3>Fornecedores</h3>\n                <p>Disponibilize produtos para revenda e conecte-se com produtores e afiliados.</p>\n            </div>\n            <div class=\"feature-card\">\n                <span class=\"feature-icon\">🤝</span>\n                <h3>Afiliados</h3>\n                <p>Divulgue produtos e ganhe comissões por cada venda gerada pelo seu link.</p>\n            </div>\n            <div class=\"feature-card\">\n                <span class=\"feature-icon\">💳</span>\n                <h3>Pagamentos</h3>\n                <p>Integração com gateways de pagamento para receber comissões automaticamente.</p>\n            </div>\n            <div class=\"feature-card\">\n                <span class=\"feature-icon\">📊</span>\n                <h3>Relatórios</h3>\n                <p>Dashboards com vendas, cliques, conversões e comissões por período.</p>\n            </div>\n            <div class=\"feature-card\">\n                <span class=\"feature-icon\">🔐</span>\n                <h3>API Logzz</h3>\n                <p>Integre seus dados com a API oficial do Logzz para sincronizar produtos e vendas.</p>\n            </div>\n        </div>\n    </section>\n\n    <section class=\"cta\">\n        <h2>Pronto para começar?</h2>\n        <p>Crie sua conta grátis e comece a vender hoje mesmo.</p>\n        <a href=\"cadastro.html\" class=\"btn-primary\" style=\"background: #ffd700; color: #333;\">Criar conta grátis</a>\n    </section>\n\n    <footer>\n        <p>&copy; 2026 Logzz02 — Sistema de Afiliados, Produtores e Fornecedores. Site e API no Cloudflare (logzz02).</p>\n    </footer>\n\n</body>\n</html>","vendas":"<!DOCTYPE html>\n<html lang=\"pt-BR\">\n<head>\n<meta charset=\"UTF-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n<title>Casa Prática — Aspirador de Pó Portátil e Progressiva Vegetal Creme | Pague na entrega</title>\n<meta name=\"description\" content=\"Aspirador de Pó Portátil por R$ 139,99 e Progressiva Vegetal Creme por R$ 150,00, com frete grátis e pagamento na entrega pelo checkout Logzz.\">\n<style>\n*{margin:0;padding:0;box-sizing:border-box}\n:root{--verde:#137547;--verde-escuro:#0d5c37;--escuro:#1d3557;--cinza:#5b6572;--fundo:#f6f8f7;--borda:#e2e8e4}\nbody{font-family:system-ui,-apple-system,\"Segoe UI\",Roboto,Arial,sans-serif;line-height:1.6;color:#222;background:var(--fundo)}\n.topo{background:var(--verde);color:#fff;text-align:center;padding:10px 16px;font-weight:700}\nheader{background:#fff;border-bottom:1px solid var(--borda)}\n.header-inner{max-width:1100px;margin:0 auto;padding:14px 20px;display:flex;justify-content:space-between;align-items:center;gap:16px}\n.logo{font-weight:800;font-size:1.4rem;color:var(--escuro)}.logo span{color:var(--verde)}\nnav a{margin-left:20px;color:var(--cinza);font-weight:600;text-decoration:none}\n.hero{background:#fff;text-align:center;padding:48px 20px 32px}\n.selo{display:inline-block;background:#fff3cd;color:#856404;border:1px solid #ffeaa7;border-radius:20px;padding:6px 14px;font-weight:700;font-size:.9rem;margin-bottom:16px}\nh1{font-size:clamp(1.9rem,5vw,2.8rem);color:var(--escuro);line-height:1.15;margin-bottom:14px}h1 b{color:var(--verde)}\n.sub{color:var(--cinza);font-size:clamp(1rem,2.5vw,1.2rem);max-width:720px;margin:0 auto}\n.confianca{display:flex;gap:12px;justify-content:center;flex-wrap:wrap;margin-top:26px}\n.confianca span{background:#eef7f1;color:var(--verde-escuro);border:1px solid #cfe8d8;border-radius:20px;padding:8px 16px;font-weight:700;font-size:.9rem}\nsection{padding:44px 20px}.container{max-width:1100px;margin:0 auto}\n.produtos{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:24px}\n.produto{background:#fff;border:1px solid var(--borda);border-radius:16px;padding:28px 24px;box-shadow:0 4px 20px rgba(0,0,0,.06);display:flex;flex-direction:column}\n.tag{align-self:flex-start;background:#eef7f1;color:var(--verde-escuro);font-weight:700;font-size:.85rem;border-radius:20px;padding:4px 12px;margin-bottom:14px}\n.produto h2{color:var(--escuro);font-size:1.6rem;line-height:1.25;margin-bottom:10px}\n.produto p{color:var(--cinza);margin-bottom:14px}\n.produto ul{list-style:none;margin-bottom:18px}.produto li{padding:6px 0 6px 28px;position:relative}\n.produto li::before{content:\"✓\";position:absolute;left:0;color:var(--verde);font-weight:800}\n.preco{font-size:2.2rem;font-weight:800;color:var(--verde);line-height:1.1}\n.preco-nota{color:var(--cinza);font-size:.95rem;margin:4px 0 18px}\n.cta{display:block;text-align:center;background:var(--verde);color:#fff;text-decoration:none;font-weight:800;font-size:1.1rem;padding:16px 20px;border-radius:12px;margin-top:auto}\n.cta:hover{background:var(--verde-escuro)}\n.cta-nota{text-align:center;color:var(--cinza);font-size:.85rem;margin-top:10px}\n.como{background:#fff;border-top:1px solid var(--borda);border-bottom:1px solid var(--borda)}\n.como h2,.duvidas h2{text-align:center;color:var(--escuro);font-size:clamp(1.6rem,4vw,2.1rem);margin-bottom:28px}\n.passos{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:20px}\n.passo{text-align:center;padding:22px;border:1px solid var(--borda);border-radius:12px;background:var(--fundo)}\n.num{display:inline-block;width:36px;height:36px;line-height:36px;border-radius:50%;background:var(--verde);color:#fff;font-weight:800;margin-bottom:12px}\n.passo h3{color:var(--escuro);margin-bottom:8px}.passo p{color:var(--cinza);font-size:.95rem}\n.duvidas details{background:#fff;border:1px solid var(--borda);border-radius:12px;padding:16px 20px;margin-bottom:12px}\n.duvidas summary{font-weight:700;color:var(--escuro);cursor:pointer}\n.duvidas details p{color:var(--cinza);margin-top:10px}\nfooter{text-align:center;color:var(--cinza);font-size:.9rem;padding:28px 20px 40px}\n@media(max-width:640px){nav{display:none}.header-inner{justify-content:center}}\n</style>\n</head>\n<body>\n<div class=\"topo\">Frete grátis &middot; Você só paga quando o produto chegar</div>\n<header><div class=\"header-inner\"><div class=\"logo\">Casa <span>Prática</span></div>\n<nav><a href=\"#produtos\">Produtos</a><a href=\"#como-funciona\">Como funciona</a><a href=\"#duvidas\">Dúvidas</a></nav></div></header>\n<div class=\"hero\">\n<span class=\"selo\">Pagamento na entrega</span>\n<h1>Peça agora e <b>pague só na entrega</b></h1>\n<p class=\"sub\">Dois produtos com frete grátis e checkout da Logzz. Você faz o pedido online e paga quando receber, sem pagar nada adiantado aqui nesta página.</p>\n<div class=\"confianca\"><span>✓ Frete grátis</span><span>✓ Pague na entrega</span><span>✓ Checkout Logzz</span></div>\n</div>\n<section id=\"produtos\"><div class=\"container\"><div class=\"produtos\">\n<article class=\"produto\" id=\"aspirador\">\n<span class=\"tag\">Para a casa</span>\n<h2>Aspirador de Pó Portátil</h2>\n<p>Um aspirador portátil para a limpeza do dia a dia. Veja a descrição completa do produto no checkout da Logzz antes de confirmar.</p>\n<ul><li>Formato portátil, fácil de guardar</li><li>Frete grátis</li><li>Pagamento na entrega</li></ul>\n<div class=\"preco\">R$ 139,99</div>\n<p class=\"preco-nota\">1 unidade &middot; frete grátis &middot; pague na entrega</p>\n<a class=\"cta\" href=\"https://entrega.logzz.com.br/pay/memgnygdg/oxnro-1-unidade\" rel=\"noopener\">Pedir o Aspirador — pagar na entrega</a>\n<p class=\"cta-nota\">Você será levado ao checkout da Logzz para confirmar o pedido.</p>\n</article>\n<article class=\"produto\" id=\"progressiva\">\n<span class=\"tag\">Para o cabelo</span>\n<h2>Progressiva Vegetal Creme</h2>\n<p>Creme de progressiva vegetal para cuidar dos fios em casa, seguindo as orientações do fabricante no checkout e na embalagem.</p>\n<ul><li>Progressiva em creme, de origem vegetal</li><li>Frete grátis</li><li>Pagamento na entrega</li></ul>\n<div class=\"preco\">R$ 150,00</div>\n<p class=\"preco-nota\">Frete grátis &middot; pague na entrega</p>\n<a class=\"cta\" href=\"https://entrega.logzz.com.br/pay/memknl6wl/nova-oferta--01-prog-sem-entrega-garantida-1907\" rel=\"noopener\">Pedir a Progressiva — pagar na entrega</a>\n<p class=\"cta-nota\">Você será levado ao checkout da Logzz para confirmar o pedido.</p>\n</article>\n</div></div></section>\n<section class=\"como\" id=\"como-funciona\"><div class=\"container\">\n<h2>Como funciona</h2>\n<div class=\"passos\">\n<div class=\"passo\"><span class=\"num\">1</span><h3>Escolha o produto</h3><p>Clique no botão do produto que você quer. O pedido é feito no checkout da Logzz.</p></div>\n<div class=\"passo\"><span class=\"num\">2</span><h3>Confirme o pedido</h3><p>Preencha seus dados de entrega no checkout e confira o valor total antes de confirmar.</p></div>\n<div class=\"passo\"><span class=\"num\">3</span><h3>Pague na entrega</h3><p>O produto é entregue no endereço informado e o pagamento é feito na entrega, nas condições mostradas no checkout.</p></div>\n</div></div></section>\n<section class=\"duvidas\" id=\"duvidas\"><div class=\"container\">\n<h2>Dúvidas frequentes</h2>\n<details><summary>Preciso pagar alguma coisa agora?</summary><p>Não nesta página. O pedido é confirmado no checkout da Logzz e o pagamento é feito na entrega, nas condições apresentadas lá.</p></details>\n<details><summary>O frete é grátis mesmo?</summary><p>Sim, os dois produtos desta página estão com frete grátis. Confira sempre o valor total no checkout antes de confirmar o pedido.</p></details>\n<details><summary>Qual é o preço de cada produto?</summary><p>Aspirador de Pó Portátil: R$ 139,99 (1 unidade). Progressiva Vegetal Creme: R$ 150,00. Os dois com frete grátis e pagamento na entrega.</p></details>\n<details><summary>Onde vejo os detalhes completos do produto?</summary><p>No checkout da Logzz de cada produto, ao clicar no botão de pedido. Lá estão a descrição completa e as condições de entrega e de pagamento.</p></details>\n</div></section>\n<footer>\n<p>Casa Prática &middot; Pedidos e pagamento processados pela Logzz no checkout de cada produto.</p>\n<p>Confira preço, condições de entrega e de pagamento no checkout antes de confirmar.</p>\n</footer>\n</body>\n</html>\n","admin":"<!doctype html>\n<html lang=\"pt-BR\"><head><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Admin — Configurações — Logzz02</title>\n<style>\nbody{font-family:system-ui,sans-serif;max-width:760px;margin:24px auto;padding:0 16px;color:#111}\n.cartao{border:1px solid #ccc;border-radius:10px;padding:16px;margin:14px 0}\n.estado{font-weight:600}.ok{color:#137333}.falta{color:#b3261e}\ninput{width:100%;padding:10px;margin:8px 0;box-sizing:border-box}\nbutton{padding:10px 18px;cursor:pointer}\n#msg{white-space:pre-wrap;border:1px solid #999;border-radius:8px;padding:12px;display:none;user-select:text}\na{color:#0b57d0}\n</style></head><body>\n<h1>Admin — Configurações — Logzz02</h1>\n<p>Cole cada chave na sua caixa e clique no Salvar dela, uma por vez.\nO valor fica guardado na tabela <b>Configurar</b> do banco deste projeto e\n<b>nunca aparece de volta na tela</b> — aqui só mostra “configurada” ou “não configurada”.</p>\n<p>O estado abaixo já vem do banco: chave <b>“Configurada ✓”</b> não\nprecisa ser colada de novo — cole só se for trocar o valor.</p>\n<p><label>Token do Admin (só para salvar ou aplicar; ver o estado não precisa):\n<input id=\"token\" type=\"password\" autocomplete=\"off\"></label>\n<button onclick=\"carregar()\">Abrir</button></p>\n<div id=\"msg\"></div><div id=\"lista\"></div>\n\n<div class=\"cartao\" id=\"cartao-modo\"><h3>Desenvolvimento / Produção</h3>\n<p id=\"modo-texto\">Conferindo o modo…</p>\n<p><button id=\"acesso-direto\" hidden>Acesso direto (desenvolvimento) — entrar sem senha</button></p>\n<p><label><input type=\"checkbox\" id=\"interruptor-producao\" style=\"width:auto\">\n<b>Desenvolvimento acabou / produção</b> — ligue quando for vender:\no acesso direto some e a senha/token passa a ser exigida.</label></p>\n<p><small>O interruptor só muda com o Token do Admin (letra A) colado\nacima. Salvar chave e aplicar também continuam pedindo o token,\nmesmo em desenvolvimento.</small></p></div>\n<div class=\"cartao\" id=\"cartao-backup\"><h3>Backup</h3>\n<p id=\"backup-texto\">Conferindo o último backup…</p>\n<p><button id=\"backup-exportar\">Baixar backup do banco (.json)</button>\n<a href=\"https://github.com/linkportal/logzz02/archive/refs/heads/main.zip\"><button type=\"button\">Baixar código (.zip)</button></a></p>\n<p><label>Restaurar backup (.json) — entra por id, sem apagar nada:\n<input id=\"backup-arquivo\" type=\"file\" accept=\".json,application/json\"></label>\n<button id=\"backup-restaurar\">Restaurar</button></p>\n<p><small>Exporta todas as tabelas de dados, menos a Configurar\n(chaves A–F) e senhas/credenciais. Guarde o arquivo na pasta de\nbackup da sua máquina (letra F). Em desenvolvimento entra com o\nacesso direto; em produção, cole o Token do Admin acima.</small></p>\n<div id=\"backup-contagens\"></div></div>\n<div class=\"cartao\"><h3>Aplicar nas plataformas</h3>\n<p>Com as chaves A, B, D e E salvas, este botão grava os segredos no\nCloudflare automaticamente — você não precisa cadastrar nada lá na mão.</p>\n<button onclick=\"aplicar()\">Aplicar nas plataformas</button></div>\n<script>\nconst apiBase = new URLSearchParams(location.search).get('api')\n  || localStorage.getItem('api_configurar') || window.API_URL || '';\nif (apiBase) localStorage.setItem('api_configurar', apiBase);\nconst api = apiBase + '/api/configurar';\nconst cab = () => ({ 'Content-Type': 'application/json',\n  'X-Admin-Token': document.getElementById('token').value });\nfunction mostrar(texto, sucesso) {\n  const m = document.getElementById('msg');\n  m.style.display = 'block'; m.textContent = texto;\n  if (sucesso) setTimeout(() => { m.style.display = 'none'; }, 6000);\n  // erro fica fixo e selecionável, para copiar e colar de volta\n}\nasync function carregar() {\n  const r = await fetch(api, { headers: cab() });\n  const d = await r.json().catch(() => ({}));\n  if (!r.ok) return mostrar('Erro: ' + (d.erro || r.status), false);\n  if (d.exigeTokenParaSalvar) mostrar('Estado carregado do banco. ' +\n    'Para salvar ou aplicar, cole o Token do Admin (letra A) acima.', false);\n  document.getElementById('lista').innerHTML = d.chaves.map((c) => `\n    <div class=\"cartao\">\n      <h3>${c.letra}) ${c.nome}</h3>\n      <p>${c.rotulo}</p>\n      <p class=\"estado ${c.configurada ? 'ok' : 'falta'}\">${c.configurada ? 'Configurada ✓' : 'Não configurada'}</p>\n      <p><b>Onde pegar:</b> ${c.ondePegar} ${c.link ? `<a href=\"${c.link}\" target=\"_blank\" rel=\"noopener\">abrir</a>` : ''}</p>\n      <input id=\"campo-${c.nome}\" type=\"${c.segredo ? 'password' : 'text'}\" autocomplete=\"off\"\n             placeholder=\"${c.configurada ? 'Já configurada — cole só se for trocar' : 'Cole aqui o valor de ' + c.nome}\">\n      <button onclick=\"salvar('${c.nome}')\">Salvar ${c.letra})</button>\n    </div>`).join('');\n}\nasync function salvar(nome) {\n  const campo = document.getElementById('campo-' + nome);\n  const r = await fetch(api, { method: 'POST', headers: cab(),\n    body: JSON.stringify({ nome, valor: campo.value }) });\n  const d = await r.json().catch(() => ({}));\n  if (!r.ok) return mostrar('Erro: ' + (d.erro || r.status), false);\n  campo.value = ''; mostrar(d.mensagem, true); carregar();\n}\nasync function aplicar() {\n  const r = await fetch(api + '/aplicar', { method: 'POST', headers: cab(), body: '{}' });\n  const d = await r.json().catch(() => ({}));\n  mostrar(r.ok ? d.mensagem : 'Erro: ' + (d.erro || r.status), r.ok);\n}\ncarregar();\n</script>\n<script>\n// Modo desenvolvimento/produção (padrão 27/12/2026): acesso direto\n// sem senha em desenvolvimento; interruptor só com token Admin.\nconst baseModo = (new URLSearchParams(location.search).get('api')\n  || localStorage.getItem('api_configurar') || window.API_URL || '');\nasync function carregarModo() {\n  try {\n    const r = await fetch(baseModo + '/api/modo');\n    const d = await r.json();\n    document.getElementById('interruptor-producao').checked = !!d.producao;\n    document.getElementById('acesso-direto').hidden = !d.acessoDireto;\n    document.getElementById('modo-texto').textContent = d.producao\n      ? 'Modo PRODUÇÃO: acesso direto desligado, senha/token exigidos.'\n      : 'Modo DESENVOLVIMENTO: acesso direto sem senha liberado' +\n        (sessionStorage.getItem('acesso_desenvolvimento') ? ' (ativo nesta aba).' : '.');\n  } catch (e) { /* API antiga sem /api/modo: cartão fica neutro */ }\n}\ndocument.getElementById('acesso-direto').onclick = async () => {\n  const r = await fetch(baseModo + '/api/acesso-direto',\n    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });\n  const d = await r.json().catch(() => ({}));\n  if (!r.ok) return mostrar('Erro: ' + (d.erro || r.status), false);\n  sessionStorage.setItem('acesso_desenvolvimento', d.acesso);\n  mostrar(d.mensagem, true); carregarModo();\n};\ndocument.getElementById('interruptor-producao').onchange = async (ev) => {\n  const producao = ev.target.checked;\n  if (!confirm(producao\n    ? 'Ligar PRODUÇÃO? O acesso direto some na hora e a senha/token passa a ser exigida.'\n    : 'Voltar para DESENVOLVIMENTO? O botão de acesso direto sem senha volta.')) {\n    ev.target.checked = !producao; return;\n  }\n  const r = await fetch(baseModo + '/api/modo', { method: 'POST',\n    headers: cab(), body: JSON.stringify({ producao }) });\n  const d = await r.json().catch(() => ({}));\n  if (!r.ok) { ev.target.checked = !producao;\n    return mostrar('Erro: ' + (d.erro || r.status), false); }\n  if (producao) sessionStorage.removeItem('acesso_desenvolvimento');\n  mostrar(d.mensagem, true); carregarModo();\n};\ncarregarModo();\n</script>\n<script>\n// Backup padrão Motos03: status com aviso de 7 dias, exportar BD,\n// restaurar por id sem apagar e zip do código (botão acima).\nasync function chamarBackup(corpo) {\n  const montar = () => {\n    const h = { 'Content-Type': 'application/json' };\n    const token = document.getElementById('token').value;\n    if (token) h['X-Admin-Token'] = token;\n    const passe = sessionStorage.getItem('acesso_desenvolvimento');\n    if (passe) h['X-Acesso-Desenvolvimento'] = passe;\n    return h;\n  };\n  let r = await fetch(baseModo + '/api/backup', { method: 'POST',\n    headers: montar(), body: JSON.stringify(corpo) });\n  if (r.status === 401 && !sessionStorage.getItem('acesso_desenvolvimento')) {\n    const rp = await fetch(baseModo + '/api/acesso-direto',\n      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });\n    const dp = await rp.json().catch(() => ({}));\n    if (dp.acesso) {\n      sessionStorage.setItem('acesso_desenvolvimento', dp.acesso);\n      r = await fetch(baseModo + '/api/backup', { method: 'POST',\n        headers: montar(), body: JSON.stringify(corpo) });\n    }\n  }\n  const d = await r.json().catch(() => ({}));\n  if (!r.ok) throw new Error(d.erro || ('HTTP ' + r.status));\n  return d;\n}\nasync function carregarBackup() {\n  try {\n    const d = await chamarBackup({ action: 'status' });\n    const quando = d.ultimo_backup\n      ? new Date(d.ultimo_backup.at).toLocaleString('pt-BR') +\n        ' (' + d.ultimo_backup.rows + ' registros, ' +\n        d.ultimo_backup.tables + ' tabelas)'\n      : 'nenhum ainda';\n    document.getElementById('backup-texto').innerHTML =\n      '<b>Último backup:</b> ' + quando +\n      (d.vencido\n        ? ' — <span class=\"falta\"><b>vencido (passou de 7 dias ou nunca ' +\n          'foi feito): baixe um novo.</b></span>'\n        : ' — <span class=\"ok\">em dia.</span>');\n    document.getElementById('backup-contagens').innerHTML =\n      '<small>' + d.tables.map((t) => t.table + ': ' + t.count).join(' · ') +\n      ' — total ' + d.total_rows + ' registros em ' + d.total_tables +\n      ' tabelas (configurar e senhas fora).</small>';\n  } catch (e) {\n    document.getElementById('backup-texto').textContent =\n      'Backup: ' + e.message;\n  }\n}\ndocument.getElementById('backup-exportar').onclick = async () => {\n  try {\n    const d = await chamarBackup({ action: 'export' });\n    const blob = new Blob([JSON.stringify(d.payload, null, 2)],\n      { type: 'application/json' });\n    const a = document.createElement('a');\n    a.href = URL.createObjectURL(blob);\n    a.download = 'logzz02-backup-' +\n      new Date().toISOString().slice(0, 10) + '.json';\n    a.click();\n    URL.revokeObjectURL(a.href);\n    mostrar('Backup baixado: ' + d.total_rows + ' registros em ' +\n      d.total_tables + ' tabelas. Guarde na pasta da letra F.', true);\n    carregarBackup();\n  } catch (e) { mostrar('Erro no backup: ' + e.message, false); }\n};\ndocument.getElementById('backup-restaurar').onclick = async () => {\n  const arquivo = document.getElementById('backup-arquivo').files[0];\n  if (!arquivo) return mostrar('Escolha o arquivo .json do backup antes de restaurar.', false);\n  if (!confirm('Restaurar este backup? Entra por id e atualiza os ' +\n      'registros do arquivo, sem apagar nada. Senhas não voltam.')) return;\n  try {\n    const payload = JSON.parse(await arquivo.text());\n    const d = await chamarBackup({ action: 'import', payload });\n    const resumo = Object.entries(d.results).map(([t, r]) =>\n      t + ': +' + r.inserted + ' novos, ' + r.updated + ' atualizados' +\n      (r.error ? ' ERRO ' + r.error : '')).join('\\n');\n    mostrar('Restauração concluída.\\n' + resumo +\n      (d.ignoradas.length ? '\\nIgnoradas (fora do backup): ' +\n        d.ignoradas.join(', ') : ''), false);\n    carregarBackup();\n  } catch (e) { mostrar('Erro ao restaurar: ' + e.message, false); }\n};\ncarregarBackup();\n</script>\n<script>\n// Olhinho mostrar/ocultar senha — padrão Renato (27/12/2026):\n// todo campo de senha (login, token Admin, chave A–F, credencial)\n// ganha um botão de olho ao lado para conferir o que foi digitado/\n// colado. Mostra só o que a pessoa acabou de digitar na caixa —\n// valor já salvo nunca volta do servidor, então nunca aparece aqui.\n//\n// Uso: incluir este script na página (ou embutir o código) e pronto:\n// ele liga sozinho, inclusive em campos criados depois (telas que\n// desenham formulários por JavaScript), via MutationObserver.\n// Manual: window.Olhinho.ligar(raizOpcional).\n(function () {\n  'use strict';\n  var OLHO = '<svg viewBox=\"0 0 24 24\" width=\"18\" height=\"18\" fill=\"none\" ' +\n    'stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" ' +\n    'stroke-linejoin=\"round\" aria-hidden=\"true\">' +\n    '<path d=\"M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z\"/>' +\n    '<circle cx=\"12\" cy=\"12\" r=\"3\"/></svg>';\n  var OLHO_FECHADO = '<svg viewBox=\"0 0 24 24\" width=\"18\" height=\"18\" ' +\n    'fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" ' +\n    'stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\">' +\n    '<path d=\"M17.94 17.94A10.6 10.6 0 0 1 12 19c-7 0-11-7-11-7a17.6 ' +\n    '17.6 0 0 1 4.06-4.94M9.9 4.24A9.5 9.5 0 0 1 12 5c7 0 11 7 11 7a17.7 ' +\n    '17.7 0 0 1-2.16 3.19M14.12 14.12A3 3 0 1 1 9.88 9.88\"/>' +\n    '<line x1=\"1\" y1=\"1\" x2=\"23\" y2=\"23\"/></svg>';\n\n  function estilo() {\n    if (document.getElementById('olhinho-estilo')) return;\n    var s = document.createElement('style');\n    s.id = 'olhinho-estilo';\n    s.textContent =\n      '.campo-senha{position:relative;display:block;flex:1}' +\n      '.campo-senha>input{width:100%;box-sizing:border-box;padding-right:42px}' +\n      '.olhinho{position:absolute;right:4px;top:50%;transform:translateY(-50%);' +\n      'background:none;border:0;cursor:pointer;padding:6px;line-height:0;' +\n      'color:inherit;opacity:.75;border-radius:6px}' +\n      '.olhinho:hover{opacity:1}';\n    document.head.appendChild(s);\n  }\n\n  function ligarUm(campo) {\n    if (!campo || campo.dataset.olhinho) return;\n    campo.dataset.olhinho = '1';\n    estilo();\n    var caixa = document.createElement('span');\n    caixa.className = 'campo-senha';\n    campo.parentNode.insertBefore(caixa, campo);\n    caixa.appendChild(campo);\n    var botao = document.createElement('button');\n    botao.type = 'button';\n    botao.className = 'olhinho';\n    botao.innerHTML = OLHO;\n    botao.title = 'Mostrar senha';\n    botao.setAttribute('aria-label', 'Mostrar senha');\n    botao.onclick = function () {\n      var mostrar = campo.type === 'password';\n      campo.type = mostrar ? 'text' : 'password';\n      botao.innerHTML = mostrar ? OLHO_FECHADO : OLHO;\n      botao.title = mostrar ? 'Ocultar senha' : 'Mostrar senha';\n      botao.setAttribute('aria-label', botao.title);\n      campo.focus();\n    };\n    caixa.appendChild(botao);\n  }\n\n  function ligar(raiz) {\n    (raiz || document).querySelectorAll('input[type=\"password\"]')\n      .forEach(ligarUm);\n  }\n\n  function iniciar() {\n    ligar(document);\n    new MutationObserver(function () { ligar(document); })\n      .observe(document.body, { childList: true, subtree: true });\n  }\n  if (document.readyState === 'loading')\n    document.addEventListener('DOMContentLoaded', iniciar);\n  else iniciar();\n\n  window.Olhinho = { ligar: ligar };\n})();\n\n</script>\n</body></html>\n"};
 __config.objetos = { Produtos: { listar: { publico: true, descricao: "Produtos do catálogo Logzz02 (Neon Logzz)", executar: async ({ sql, args }) => sql(
         'select id, nome, descricao, preco, preco_promocional, estoque,' +
         ' categoria, imagem_url, ativo, comissao_percentual' +
@@ -988,5 +1389,5 @@ __config.objetos = { Produtos: { listar: { publico: true, descricao: "Produtos d
           ' coalesce(sum(valor),0) as valor_total from comissoes', []);
         return { vendas: vendas[0], comissoes: comissoes[0] };
       } } } };
-const __tratar = __generica.criarManipuladorSite(__config, { criarApi: __nucleo.criarApi, criarConfigurar: __configurar.criarConfigurar, lojaSql: __configurar.lojaSql, sqlNeon: __neon.sqlNeon, criarAcesso: __acesso.criarAcesso });
+const __tratar = __generica.criarManipuladorSite(__config, { criarApi: __nucleo.criarApi, criarConfigurar: __configurar.criarConfigurar, lojaSql: __configurar.lojaSql, sqlNeon: __neon.sqlNeon, criarAcesso: __acesso.criarAcesso, criarBackup: __backup.criarBackup });
 export default { fetch: (req, env) => __tratar(req, env) };

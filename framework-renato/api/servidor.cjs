@@ -66,6 +66,7 @@ function montarWorker(config) {
     embutir('configurar.cjs',
       { nome: '__configurar', valor: '{ criarConfigurar, lojaSql }' }) +
     embutir('acesso.cjs', { nome: '__acesso', valor: '{ criarAcesso }' }) +
+    embutir('backup.cjs', { nome: '__backup', valor: '{ criarBackup }' }) +
     embutir('nucleo.cjs', { nome: '__nucleo', valor: '{ criarApi }' }) +
     embutir('generica.cjs',
       { nome: '__generica', valor: '{ criarApiGenerica, criarManipuladorSite }' }) +
@@ -76,7 +77,7 @@ function montarWorker(config) {
     ' criarApi: __nucleo.criarApi,' +
     ' criarConfigurar: __configurar.criarConfigurar,' +
     ' lojaSql: __configurar.lojaSql, sqlNeon: __neon.sqlNeon,' +
-    ' criarAcesso: __acesso.criarAcesso });\n' +
+    ' criarAcesso: __acesso.criarAcesso, criarBackup: __backup.criarBackup });\n' +
     'export default { fetch: (req, env) => __tratar(req, env) };\n';
 }
 

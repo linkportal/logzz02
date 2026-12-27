@@ -39,6 +39,10 @@
 //   POST /api/acesso-direto         -> passe sem senha, só em
 //                                       desenvolvimento (acesso.cjs)
 //   POST /api/modo {producao}       -> interruptor, só token Admin
+//   POST /api/backup                -> backup do BD (api/backup.cjs):
+//        status/diagnose/export/import; token Admin ou acesso
+//        direto em desenvolvimento; sem configurar/credenciais
+//   GET  /api/backup/codigo         -> zip do código (GitHub)
 //   GET|POST /api/objeto/:nome/:metodo
 //        -> chama o método do objeto; corpo JSON (ou query no GET) são
 //           os argumentos; método `publico:true` abre, o resto exige
@@ -60,6 +64,7 @@ function dependenciasPadrao() {
     lojaSql: require('./configurar.cjs').lojaSql,
     sqlNeon: require('./neon.cjs').sqlNeon,
     criarAcesso: require('./acesso.cjs').criarAcesso,
+    criarBackup: require('./backup.cjs').criarBackup,
   }; } catch { return {}; } // Worker embutido: deps vêm de fora
 }
 
@@ -83,6 +88,22 @@ function criarApiGenerica(config, deps) {
     ? d.criarAcesso({ loja, configurar }) : null;
   const nucleo = d.criarApi(Object.assign({}, config,
     { sqlImpl: sql, acesso }));
+  // Backup padrão Motos03 (api/backup.cjs): todas as tabelas de
+  // dados menos configurar/credenciais, restaurar por id sem
+  // apagar, aviso de 7 dias e zip do código. Acesso: token Admin
+  // de verdade ou passe de desenvolvimento (produção = só token).
+  const backup = d.criarBackup ? d.criarBackup({
+    servico: config.servico, versao: config.versao,
+    codigoZip: config.codigoZip, tabelasFora: config.backupTabelasFora,
+    sql: (env, query, params) => sql(env, query, params || []),
+    autorizar: async (req, env) => {
+      const estado = await configurar.estadoAcesso(req, env)
+        .catch(() => ({ tokenValido: false }));
+      if (estado.tokenValido) return true;
+      return acesso ? acesso.ehDesenvolvimento(req, env).catch(() => false)
+        : false;
+    },
+  }) : null;
 
   // Registro de objetos: nome -> { metodo -> função | {publico, executar} }
   const NOMES = /^[A-Za-z][A-Za-z0-9_]*$/;
@@ -173,6 +194,10 @@ function criarApiGenerica(config, deps) {
       }
       const rCfg = await configurar.tratar(req, env);
       if (rCfg) return rCfg;
+      if (backup) {
+        const rBackup = await backup.tratar(req, env);
+        if (rBackup) return rBackup;
+      }
       if (caminho === '/api/objetos' && req.method === 'GET')
         return json(200, { servico: config.servico || 'api',
           versao: config.versao || '0.1.0', objetos: registro() });
@@ -192,7 +217,7 @@ function criarApiGenerica(config, deps) {
     }
   }
 
-  return { tratar, registro, configurar, nucleo, acesso };
+  return { tratar, registro, configurar, nucleo, acesso, backup };
 }
 
 // Site + API no mesmo endereço (padrão nomeNN, sem Worker -api separado):

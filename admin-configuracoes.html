@@ -31,6 +31,18 @@ o acesso direto some e a senha/token passa a ser exigida.</label></p>
 <p><small>O interruptor só muda com o Token do Admin (letra A) colado
 acima. Salvar chave e aplicar também continuam pedindo o token,
 mesmo em desenvolvimento.</small></p></div>
+<div class="cartao" id="cartao-backup"><h3>Backup</h3>
+<p id="backup-texto">Conferindo o último backup…</p>
+<p><button id="backup-exportar">Baixar backup do banco (.json)</button>
+<a href="https://github.com/linkportal/logzz02/archive/refs/heads/main.zip"><button type="button">Baixar código (.zip)</button></a></p>
+<p><label>Restaurar backup (.json) — entra por id, sem apagar nada:
+<input id="backup-arquivo" type="file" accept=".json,application/json"></label>
+<button id="backup-restaurar">Restaurar</button></p>
+<p><small>Exporta todas as tabelas de dados, menos a Configurar
+(chaves A–F) e senhas/credenciais. Guarde o arquivo na pasta de
+backup da sua máquina (letra F). Em desenvolvimento entra com o
+acesso direto; em produção, cole o Token do Admin acima.</small></p>
+<div id="backup-contagens"></div></div>
 <div class="cartao"><h3>Aplicar nas plataformas</h3>
 <p>Com as chaves A, B, D e E salvas, este botão grava os segredos no
 Cloudflare automaticamente — você não precisa cadastrar nada lá na mão.</p>
@@ -121,6 +133,92 @@ document.getElementById('interruptor-producao').onchange = async (ev) => {
   mostrar(d.mensagem, true); carregarModo();
 };
 carregarModo();
+</script>
+<script>
+// Backup padrão Motos03: status com aviso de 7 dias, exportar BD,
+// restaurar por id sem apagar e zip do código (botão acima).
+async function chamarBackup(corpo) {
+  const montar = () => {
+    const h = { 'Content-Type': 'application/json' };
+    const token = document.getElementById('token').value;
+    if (token) h['X-Admin-Token'] = token;
+    const passe = sessionStorage.getItem('acesso_desenvolvimento');
+    if (passe) h['X-Acesso-Desenvolvimento'] = passe;
+    return h;
+  };
+  let r = await fetch(baseModo + '/api/backup', { method: 'POST',
+    headers: montar(), body: JSON.stringify(corpo) });
+  if (r.status === 401 && !sessionStorage.getItem('acesso_desenvolvimento')) {
+    const rp = await fetch(baseModo + '/api/acesso-direto',
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const dp = await rp.json().catch(() => ({}));
+    if (dp.acesso) {
+      sessionStorage.setItem('acesso_desenvolvimento', dp.acesso);
+      r = await fetch(baseModo + '/api/backup', { method: 'POST',
+        headers: montar(), body: JSON.stringify(corpo) });
+    }
+  }
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.erro || ('HTTP ' + r.status));
+  return d;
+}
+async function carregarBackup() {
+  try {
+    const d = await chamarBackup({ action: 'status' });
+    const quando = d.ultimo_backup
+      ? new Date(d.ultimo_backup.at).toLocaleString('pt-BR') +
+        ' (' + d.ultimo_backup.rows + ' registros, ' +
+        d.ultimo_backup.tables + ' tabelas)'
+      : 'nenhum ainda';
+    document.getElementById('backup-texto').innerHTML =
+      '<b>Último backup:</b> ' + quando +
+      (d.vencido
+        ? ' — <span class="falta"><b>vencido (passou de 7 dias ou nunca ' +
+          'foi feito): baixe um novo.</b></span>'
+        : ' — <span class="ok">em dia.</span>');
+    document.getElementById('backup-contagens').innerHTML =
+      '<small>' + d.tables.map((t) => t.table + ': ' + t.count).join(' · ') +
+      ' — total ' + d.total_rows + ' registros em ' + d.total_tables +
+      ' tabelas (configurar e senhas fora).</small>';
+  } catch (e) {
+    document.getElementById('backup-texto').textContent =
+      'Backup: ' + e.message;
+  }
+}
+document.getElementById('backup-exportar').onclick = async () => {
+  try {
+    const d = await chamarBackup({ action: 'export' });
+    const blob = new Blob([JSON.stringify(d.payload, null, 2)],
+      { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'logzz02-backup-' +
+      new Date().toISOString().slice(0, 10) + '.json';
+    a.click();
+    URL.revokeObjectURL(a.href);
+    mostrar('Backup baixado: ' + d.total_rows + ' registros em ' +
+      d.total_tables + ' tabelas. Guarde na pasta da letra F.', true);
+    carregarBackup();
+  } catch (e) { mostrar('Erro no backup: ' + e.message, false); }
+};
+document.getElementById('backup-restaurar').onclick = async () => {
+  const arquivo = document.getElementById('backup-arquivo').files[0];
+  if (!arquivo) return mostrar('Escolha o arquivo .json do backup antes de restaurar.', false);
+  if (!confirm('Restaurar este backup? Entra por id e atualiza os ' +
+      'registros do arquivo, sem apagar nada. Senhas não voltam.')) return;
+  try {
+    const payload = JSON.parse(await arquivo.text());
+    const d = await chamarBackup({ action: 'import', payload });
+    const resumo = Object.entries(d.results).map(([t, r]) =>
+      t + ': +' + r.inserted + ' novos, ' + r.updated + ' atualizados' +
+      (r.error ? ' ERRO ' + r.error : '')).join('\n');
+    mostrar('Restauração concluída.\n' + resumo +
+      (d.ignoradas.length ? '\nIgnoradas (fora do backup): ' +
+        d.ignoradas.join(', ') : ''), false);
+    carregarBackup();
+  } catch (e) { mostrar('Erro ao restaurar: ' + e.message, false); }
+};
+carregarBackup();
 </script>
 <script>
 // Olhinho mostrar/ocultar senha — padrão Renato (27/12/2026):
