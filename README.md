@@ -1,4 +1,4 @@
-# Logzz02 — site + API (0.2.0)
+# Logzz02 — site + API (0.2.1)
 
 - Site e API no mesmo endereço: https://logzz02.linkportal.workers.dev/
   (index, /vendas/, /admin-configuracoes.html e /api/*), Worker `logzz02`
@@ -26,9 +26,14 @@
   index/vendas/admin + framework embutido). Páginas não embutidas
   (login/cadastro/produtos) são buscadas no GitHub Pages do logzz01
   como reserva.
-- Atenção: vendas/index.html é a página que já estava no repo
-  (Barbeador 3 em 1) com WhatsApp de exemplo 5511999999999 e botão
-  de oferta sem checkout — trocar pelo produto/checkout real antes
-  de divulgar.
+- `/vendas/` (0.2.1, 27/12/2026): página real Casa Prática, venda
+  sem aparecer, sem WhatsApp de exemplo — Aspirador de Pó Portátil
+  R$ 139,99 (frete grátis, paga na entrega, comissão R$ 56,00) e
+  Progressiva Vegetal Creme R$ 150,00 (frete grátis, paga na
+  entrega, comissão R$ 67,50), botões direto para os checkouts
+  Logzz `entrega.logzz.com.br/pay/memgnygdg/oxnro-1-unidade` e
+  `entrega.logzz.com.br/pay/memknl6wl/nova-oferta--01-prog-sem-entrega-garantida-1907`
+  (HTTP 200 e preços conferidos ao vivo antes de publicar).
+  Comissão não aparece na página pública.
 - A chave Logzz embutida no repo público logzz01 continua pendente
   de rotação pelo Renato (não copiada para cá).
